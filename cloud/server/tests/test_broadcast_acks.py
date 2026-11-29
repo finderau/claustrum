@@ -300,15 +300,25 @@ def test_heartbeat_cutoff_still_purges_fully_read_broadcast(m):
     assert _purge(m, m.time.time() - claustrum.CLEANUP_SECONDS) == 1
 
 
-def test_gc_drops_broadcast_pending_only_for_a_finished_session(m, capsys):
-    _start(m, "a", "quit", "sender")
-    _send(m, "sender", "all", "hello", at=m.time.time() - 900)
+def test_gc_between_exit_and_relaunch_keeps_pane_handoff(m, monkeypatch, capsys):
+    monkeypatch.setattr(m, "_host", lambda: "host-1")
+    monkeypatch.setattr(m, "_boot_id", lambda: "boot-1")
+    monkeypatch.setenv("TMUX_PANE", "%5")
+    _start(m, "before")
+    monkeypatch.delenv("TMUX_PANE")
+    _start(m, "a", "sender")
+    _send(m, "sender", "all", "renamed UserService", at=m.time.time() - 900)
     _read(m, "a")
     db = m.get_db()
-    db.execute("UPDATE sessions SET status = 'done' WHERE uid = 'quit'")
+    db.execute("UPDATE sessions SET status = 'dead' WHERE uid = 'before'")
     db.commit()
     db.close()
     m.cmd_gc(None)
+    monkeypatch.setenv("TMUX_PANE", "%5")
+    _start(m, "after")
+    assert _read(m, "after") == ["renamed UserService"]
+    m.cmd_gc(None)
+    assert _count(m, "SELECT COUNT(*) FROM sessions WHERE uid = 'before'") == 0
     assert _count(m, "SELECT COUNT(*) FROM messages") == 0
 
 
@@ -320,12 +330,12 @@ def test_purge_drops_unread_broadcast_after_ttl(m):
     assert _count(m, "SELECT COUNT(*) FROM message_recipients") == 0
 
 
-def test_purge_ignores_recipients_that_ended(m):
-    _start(m, "a", "quit", "sender")
+def test_purge_ignores_recipients_that_handed_off(m):
+    _start(m, "a", "retired", "sender")
     _send(m, "sender", "all", "hello", at=m.time.time() - 900)
     _read(m, "a")
     db = m.get_db()
-    db.execute("UPDATE sessions SET status = 'done' WHERE uid = 'quit'")
+    db.execute("UPDATE sessions SET status = 'superseded' WHERE uid = 'retired'")
     db.commit()
     db.close()
     assert _purge(m, m.time.time()) == 1

@@ -2444,10 +2444,11 @@ def _clean_stale(db, now):
 
     # Purge old done/stale sessions and read messages. 'dead' sessions are
     # verified-gone (reaped by _reap_dead), so drop them right away rather than
-    # waiting out CLEANUP_SECONDS — their uid never returns.
+    # waiting out CLEANUP_SECONDS — their uid never returns. One with unread
+    # broadcasts is kept until they expire, so a relaunch in its pane inherits them.
     old = now - CLEANUP_SECONDS
     _purge_messages(db, old)
-    db.execute("DELETE FROM sessions WHERE status = 'dead'")
+    db.execute(f"DELETE FROM sessions WHERE status = 'dead' AND {_NO_UNREAD_BROADCASTS}")
     # 'superseded' (a retired pane predecessor) is kept on the retention timer,
     # not dropped like 'dead' — the transcript→topic nugget-miner still joins on
     # its uid, so it needs to outlive the checkin that retired it.
@@ -2467,14 +2468,17 @@ _BROADCAST_RECIPIENT = (
     "s.status IN ('active', 'stale', 'paused') AND s.uid NOT LIKE 'tmux-%'"
 )
 
-# Unread by a recipient that may still prompt. A recipient whose row was deleted
-# (gc drops idle sessions) still counts: the same uid can register again.
+# Unread by a recipient that hasn't handed off to a pane successor. An ended
+# recipient still counts until the TTL: a relaunch in its pane inherits it.
 _BROADCAST_PENDING = """
     EXISTS (SELECT 1 FROM message_recipients r
             WHERE r.message_id = m.id AND r.read_at IS NULL
-              AND r.uid NOT IN (SELECT uid FROM sessions
-                                WHERE status IN ('done', 'dead', 'superseded')))
+              AND r.uid NOT IN (SELECT uid FROM sessions WHERE status = 'superseded'))
 """
+
+_NO_UNREAD_BROADCASTS = (
+    "uid NOT IN (SELECT uid FROM message_recipients WHERE read_at IS NULL)"
+)
 
 
 def _insert_message(db, from_uid, to_uid, mtype, body, now=None):
@@ -2990,13 +2994,22 @@ def _retire_pane_predecessors(db, uid, host, boot, pane, inherit_classification=
         db.execute("DELETE FROM claims WHERE uid = ?", (p["uid"],))
     # The pane's previous agents hand their unread broadcasts on, including one
     # the heartbeat already reaped before this session registered.
+    reaped = [r["uid"] for r in db.execute(
+        "SELECT uid FROM sessions WHERE tmux_pane = ? AND host = ? AND boot_id = ? "
+        "AND uid != ? AND status = 'dead'",
+        (pane, host, boot, uid),
+    )]
+    handed_off = json.dumps([p["uid"] for p in preds] + reaped)
     db.execute(
         "INSERT OR IGNORE INTO message_recipients (message_id, uid) "
-        "SELECT r.message_id, ? FROM message_recipients r "
-        "WHERE r.read_at IS NULL AND (r.uid IN (SELECT value FROM json_each(?)) "
-        "  OR r.uid IN (SELECT uid FROM sessions WHERE tmux_pane = ? AND host = ? "
-        "               AND boot_id = ? AND uid != ? AND status = 'dead'))",
-        (uid, json.dumps([p["uid"] for p in preds]), pane, host, boot, uid),
+        "SELECT message_id, ? FROM message_recipients "
+        "WHERE read_at IS NULL AND uid IN (SELECT value FROM json_each(?))",
+        (uid, handed_off),
+    )
+    db.execute(
+        "DELETE FROM message_recipients "
+        "WHERE read_at IS NULL AND uid IN (SELECT value FROM json_each(?))",
+        (handed_off,),
     )
 
 
@@ -7109,10 +7122,11 @@ def cmd_gc(_args):
     _reap_dead(db, now)
     _clean_stale(db, now)
     old = now - 600
-    # Before the delete: a finished recipient must still read as finished.
     msgs = _purge_messages(db, old)
+    # A session with unread broadcasts keeps its row (and pane) until they expire.
     removed = db.execute(
-        "DELETE FROM sessions WHERE status IN ('stale', 'done', 'dead')"
+        f"DELETE FROM sessions WHERE status IN ('stale', 'done', 'dead') "
+        f"AND {_NO_UNREAD_BROADCASTS}"
     ).rowcount
     orphaned = db.execute(
         """
