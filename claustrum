@@ -51,6 +51,7 @@ DB_DIR = Path.home() / ".claustrum"
 DB_PATH = DB_DIR / "state.db"
 STALE_SECONDS = 432000   # 5 days without heartbeat = stale
 CLEANUP_SECONDS = 432000 # 5 days = remove done/stale sessions
+BROADCAST_TTL_SECONDS = 86400  # an unread broadcast older than this is dropped, not shown
 DUPLICATE_WORK_SECONDS = 604800  # recent opening briefs remain visible after a session exits
 ABANDONED_ACTIVE_SECONDS = 86400  # 24h: inactive sessions drop to paused
 PLACEHOLDER_SETTLE_SECONDS = 600  # a tmux- placeholder the hook hasn't replaced by now is the session
@@ -1835,6 +1836,9 @@ def get_db():
 
 
 def _init_schema(db):
+    had_recipients = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_recipients'"
+    ).fetchone()
     db.executescript("""
         BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS sessions (
@@ -1874,6 +1878,16 @@ def _init_schema(db):
             uid          TEXT NOT NULL,
             claimed_at   REAL NOT NULL,
             PRIMARY KEY (filepath, uid)
+        );
+
+        -- A broadcast (to_uid IS NULL) gets one row per recipient at send time,
+        -- read per session. Directed messages keep using messages.read_at. A
+        -- broadcast whose read_at is set predates this table: read for everyone.
+        CREATE TABLE IF NOT EXISTS message_recipients (
+            message_id   INTEGER NOT NULL,
+            uid          TEXT NOT NULL,
+            read_at      REAL,
+            PRIMARY KEY (message_id, uid)
         );
 
         CREATE INDEX IF NOT EXISTS idx_messages_to
@@ -2079,6 +2093,16 @@ def _init_schema(db):
     # treat them all as explicit: the heartbeat must not publish a deliberate choice.
     if "private_explicit" not in existing:
         db.execute("UPDATE sessions SET private_explicit = 1 WHERE COALESCE(private, 0) != 0")
+    # An unread broadcast written before message_recipients existed has no
+    # recipient rows; every live session other than its sender becomes one.
+    if not had_recipients:
+        db.execute(f"""
+            INSERT OR IGNORE INTO message_recipients (message_id, uid)
+            SELECT m.id, s.uid FROM messages m JOIN sessions s
+            WHERE m.to_uid IS NULL AND m.read_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM message_recipients r WHERE r.message_id = m.id)
+              AND s.uid IS NOT m.from_uid AND {_BROADCAST_RECIPIENT}
+        """)
     db.execute(f"PRAGMA user_version = {_schema_version()}")
     db.commit()
 
@@ -2424,14 +2448,100 @@ def _clean_stale(db, now):
         "DELETE FROM sessions WHERE last_seen < ? AND status IN ('stale','done','superseded')",
         (old,),
     )
-    db.execute(
-        "DELETE FROM messages WHERE read_at IS NOT NULL AND read_at < ?",
-        (old,),
-    )
+    _purge_messages(db, old)
     db.execute("DELETE FROM overlap_gate_runs WHERE ran_at < ?", (old,))
     db.execute("DELETE FROM overlap_shown WHERE shown_at < ?", (old,))
 
     return len(stale)
+
+
+# Sessions a broadcast reaches: live ones with a real uid. A heartbeat
+# placeholder (tmux-...) never runs the prompt hook, so it could never read it.
+_BROADCAST_RECIPIENT = (
+    "s.status IN ('active', 'stale', 'paused') AND s.uid NOT LIKE 'tmux-%'"
+)
+
+# Unread by a recipient that may still prompt. A recipient whose row was deleted
+# (gc drops idle sessions) still counts: the same uid can register again.
+_BROADCAST_PENDING = """
+    EXISTS (SELECT 1 FROM message_recipients r
+            WHERE r.message_id = m.id AND r.read_at IS NULL
+              AND r.uid NOT IN (SELECT uid FROM sessions
+                                WHERE status IN ('done', 'dead', 'superseded')))
+"""
+
+
+def _insert_message(db, from_uid, to_uid, mtype, body, now=None):
+    """Write a message row. A broadcast (to_uid None) also gets a recipient row
+    for each session live now, so each of them reads it once."""
+    cur = db.execute(
+        "INSERT INTO messages (from_uid, to_uid, type, body, created_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (from_uid, to_uid, mtype, body, time.time() if now is None else now),
+    )
+    if to_uid is None:
+        db.execute(
+            f"INSERT INTO message_recipients (message_id, uid) "
+            f"SELECT ?, s.uid FROM sessions s "
+            f"WHERE s.uid IS NOT ? AND {_BROADCAST_RECIPIENT}",
+            (cur.lastrowid, from_uid),
+        )
+
+
+def _purge_messages(db, cutoff):
+    """Delete read messages older than `cutoff`, and recipient rows left behind.
+    A broadcast is read once no recipient has it pending, and is dropped after
+    BROADCAST_TTL_SECONDS either way so a recipient that never returns can't pin it."""
+    removed = db.execute(
+        f"""
+        DELETE FROM messages WHERE id IN (
+            SELECT m.id FROM messages m
+            WHERE (m.read_at IS NOT NULL AND m.read_at < ?)
+               OR (m.to_uid IS NULL AND m.read_at IS NULL
+                   AND (m.created_at < ?
+                        OR (m.created_at < ? AND NOT {_BROADCAST_PENDING})))
+        )
+        """,
+        (cutoff, time.time() - BROADCAST_TTL_SECONDS, cutoff),
+    ).rowcount
+    db.execute(
+        "DELETE FROM message_recipients WHERE message_id NOT IN (SELECT id FROM messages)"
+    )
+    return removed
+
+
+def _unread_messages(db, uid):
+    """Directed messages to `uid` (not from itself) and broadcasts from the last
+    BROADCAST_TTL_SECONDS it is a recipient of, that it hasn't read."""
+    return db.execute(
+        """
+        SELECT m.id, m.to_uid, m.from_uid, m.type, m.body, m.created_at
+        FROM messages m
+        WHERE m.read_at IS NULL
+          AND ((m.to_uid = ? AND m.from_uid != ?)
+               OR (m.to_uid IS NULL AND m.created_at >= ?
+                   AND EXISTS (SELECT 1 FROM message_recipients r
+                               WHERE r.message_id = m.id AND r.uid = ?
+                                 AND r.read_at IS NULL)))
+        ORDER BY m.created_at, m.id
+        """,
+        (uid, uid, time.time() - BROADCAST_TTL_SECONDS, uid),
+    ).fetchall()
+
+
+def _mark_read(db, uid, messages, now):
+    """Mark exactly the messages `uid` was shown: directed ones on the row,
+    broadcasts on its own recipient row so other recipients still see them."""
+    directed = [(now, m["id"]) for m in messages if m["to_uid"] is not None]
+    broadcast = [(now, m["id"], uid) for m in messages if m["to_uid"] is None]
+    db.executemany(
+        "UPDATE messages SET read_at = ? WHERE id = ? AND read_at IS NULL", directed
+    )
+    db.executemany(
+        "UPDATE message_recipients SET read_at = ? "
+        "WHERE message_id = ? AND uid = ? AND read_at IS NULL",
+        broadcast,
+    )
 
 
 def _get_session_label():
@@ -2871,6 +2981,11 @@ def _retire_pane_predecessors(db, uid, host, boot, pane, inherit_classification=
     for p in preds:
         db.execute("UPDATE sessions SET status = 'superseded' WHERE uid = ?", (p["uid"],))
         db.execute("DELETE FROM claims WHERE uid = ?", (p["uid"],))
+        db.execute(
+            "INSERT OR IGNORE INTO message_recipients (message_id, uid) "
+            "SELECT message_id, ? FROM message_recipients WHERE uid = ? AND read_at IS NULL",
+            (uid, p["uid"]),
+        )
 
 
 AGENT_CLIS = {"claude", "codex", "gemini", "agy", "qwen"}
@@ -4846,30 +4961,10 @@ def hook_prompt(_args):
     cache = _read_cloud_cache(uid)
     cloud_fresh = bool(cache) and (now - (cache.get("synced_at") or 0)) < CLOUD_CACHE_FRESH
 
-    # Unread messages for this session (or broadcasts), excluding own. A clean
-    # room leaves them unread, so directed ones surface after reconnect.
-    # Broadcasts share one read_at, so another session may consume them first.
-    messages = [] if clean else db.execute(
-        """
-        SELECT from_uid, type, body, created_at FROM messages
-        WHERE (to_uid = ? OR to_uid IS NULL)
-          AND read_at IS NULL
-          AND from_uid != ?
-        ORDER BY created_at
-        """,
-        (uid, uid),
-    ).fetchall()
-
+    # A clean room leaves its messages unread, so they surface after reconnect.
+    messages = [] if clean else _unread_messages(db, uid)
     if messages:
-        db.execute(
-            """
-            UPDATE messages SET read_at = ?
-            WHERE (to_uid = ? OR to_uid IS NULL)
-              AND read_at IS NULL
-              AND from_uid != ?
-            """,
-            (now, uid, uid),
-        )
+        _mark_read(db, uid, messages, now)
 
     # Other sessions (active and stale — stale just means idle, not exited)
     others = db.execute(
@@ -5240,7 +5335,8 @@ def hook_post_tool(_args):
 
     # Only broadcast if someone else is listening
     others = db.execute(
-        "SELECT COUNT(*) as cnt FROM sessions WHERE uid != ? AND status = 'active'",
+        "SELECT COUNT(*) as cnt FROM sessions "
+        "WHERE uid != ? AND status = 'active' AND uid NOT LIKE 'tmux-%'",
         (uid,),
     ).fetchone()
 
@@ -5248,13 +5344,7 @@ def hook_post_tool(_args):
     # session has no one to broadcast to and no claimant to warn, so skip the
     # extra queries entirely on the common single-session path.
     if others["cnt"] > 0:
-        db.execute(
-            """
-            INSERT INTO messages (from_uid, to_uid, type, body, created_at)
-            VALUES (?, NULL, 'file-change', ?, ?)
-            """,
-            (uid, f"Edited {filepath}", now),
-        )
+        _insert_message(db, uid, None, "file-change", f"Edited {filepath}", now)
 
         # Directed, event-driven claim-conflict alert. If I just edited a file
         # that ANOTHER active session has CLAIMED, push that session a targeted
@@ -5956,8 +6046,9 @@ def cmd_heartbeat(args):
     # drops them now (they archive a day later like any paused row). A false reap
     # self-heals: the session re-registers 'active' on its next tick.
     reaped = [] if target else _reap_dead(db, now)
-    if reaped:
-        db.commit()
+    if not target:
+        _purge_messages(db, now - CLEANUP_SECONDS)
+    db.commit()
     db.close()
 
     # Cloud write-through (best-effort, silent on failure / privacy / offline).
@@ -6492,11 +6583,7 @@ def _deliver(db, from_uid, to_uid, mtype, body):
     to wake, and the roster surfaces it to everyone on their next turn. Caller
     commits."""
     to = None if to_uid in (None, "all") else to_uid
-    db.execute(
-        "INSERT INTO messages (from_uid, to_uid, type, body, created_at) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (from_uid, to, mtype, body, time.time()),
-    )
+    _insert_message(db, from_uid, to, mtype, body)
     # A clean room reads the row only after reconnect, so it is never pushed.
     # This process's env says nothing about the recipient: its registry row
     # decides, else the env seed it recorded at registration.
@@ -6670,13 +6757,7 @@ def cmd_done(args):
     db.execute("DELETE FROM claims WHERE uid = ?", (args.uid,))
 
     if args.summary:
-        db.execute(
-            """
-            INSERT INTO messages (from_uid, to_uid, type, body, created_at)
-            VALUES (?, NULL, 'done', ?, ?)
-            """,
-            (args.uid, args.summary, now),
-        )
+        _insert_message(db, args.uid, None, "done", args.summary, now)
 
     db.commit()
     db.close()
@@ -6765,7 +6846,17 @@ def cmd_status(_args):
             print(f"  {c['filepath']}  \u2190 {c['uid'][:12]}")
 
     unread = db.execute(
-        "SELECT COUNT(*) as cnt FROM messages WHERE read_at IS NULL"
+        f"""
+        SELECT COUNT(*) as cnt FROM messages m
+        WHERE m.read_at IS NULL
+          AND (m.to_uid IS NOT NULL
+               OR (m.created_at >= ?
+                   AND EXISTS (SELECT 1 FROM message_recipients r
+                               JOIN sessions s ON s.uid = r.uid
+                               WHERE r.message_id = m.id AND r.read_at IS NULL
+                                 AND {_BROADCAST_RECIPIENT})))
+        """,
+        (time.time() - BROADCAST_TTL_SECONDS,),
     ).fetchone()
     if unread["cnt"]:
         print(f"\n{unread['cnt']} unread message(s)")
@@ -7010,10 +7101,7 @@ def cmd_gc(_args):
         "DELETE FROM sessions WHERE status IN ('stale', 'done', 'dead')"
     ).rowcount
     old = now - 600
-    msgs = db.execute(
-        "DELETE FROM messages WHERE read_at IS NOT NULL AND read_at < ?",
-        (old,),
-    ).rowcount
+    msgs = _purge_messages(db, old)
     orphaned = db.execute(
         """
         DELETE FROM claims
@@ -7033,7 +7121,8 @@ def cmd_reset(args):
     """Nuclear option — clear everything."""
     db = get_db()
     db.executescript(
-        "DELETE FROM sessions; DELETE FROM messages; DELETE FROM claims; "
+        "DELETE FROM sessions; DELETE FROM messages; DELETE FROM message_recipients; "
+        "DELETE FROM claims; "
         "DELETE FROM overlap_gate_runs; DELETE FROM overlap_shown; "
         "DELETE FROM work_starts;"
     )
