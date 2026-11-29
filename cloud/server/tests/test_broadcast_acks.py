@@ -155,15 +155,32 @@ def test_pane_successor_inherits_unread_broadcasts(m, monkeypatch):
     _start(m, "before")
     monkeypatch.delenv("TMUX_PANE")
     _start(m, "sender")
-    _send(m, "sender", "all", "renamed UserService")
+    _send(m, "sender", "all", "renamed UserService", at=m.time.time() - 900)
     monkeypatch.setenv("TMUX_PANE", "%5")
     _start(m, "after")
     assert _read(m, "after") == ["renamed UserService"]
     db = m.get_db()
     assert db.execute("SELECT status FROM sessions WHERE uid = 'before'").fetchone()[0] \
         == "superseded"
-    assert m._purge_messages(db, m.time.time() + 1) == 1
+    assert m._purge_messages(db, m.time.time()) == 1
     db.close()
+
+
+def test_pane_successor_inherits_from_reaped_predecessor(m, monkeypatch):
+    monkeypatch.setattr(m, "_host", lambda: "host-1")
+    monkeypatch.setattr(m, "_boot_id", lambda: "boot-1")
+    monkeypatch.setenv("TMUX_PANE", "%5")
+    _start(m, "before")
+    monkeypatch.delenv("TMUX_PANE")
+    _start(m, "sender")
+    _send(m, "sender", "all", "renamed UserService")
+    db = m.get_db()
+    db.execute("UPDATE sessions SET status = 'dead' WHERE uid = 'before'")
+    db.commit()
+    db.close()
+    monkeypatch.setenv("TMUX_PANE", "%5")
+    _start(m, "after")
+    assert _read(m, "after") == ["renamed UserService"]
 
 
 def test_broadcast_past_ttl_is_not_shown(m):
@@ -273,7 +290,26 @@ def test_purge_keeps_recent_broadcast_even_when_all_read(m):
     _start(m, "a", "sender")
     _send(m, "sender", "all", "hello", at=m.time.time() - 10)
     _read(m, "a")
-    assert _purge(m, m.time.time() - 100) == 0
+    assert _purge(m, m.time.time()) == 0
+
+
+def test_heartbeat_cutoff_still_purges_fully_read_broadcast(m):
+    _start(m, "a", "sender")
+    _send(m, "sender", "all", "hello", at=m.time.time() - 900)
+    _read(m, "a")
+    assert _purge(m, m.time.time() - claustrum.CLEANUP_SECONDS) == 1
+
+
+def test_gc_drops_broadcast_pending_only_for_a_finished_session(m, capsys):
+    _start(m, "a", "quit", "sender")
+    _send(m, "sender", "all", "hello", at=m.time.time() - 900)
+    _read(m, "a")
+    db = m.get_db()
+    db.execute("UPDATE sessions SET status = 'done' WHERE uid = 'quit'")
+    db.commit()
+    db.close()
+    m.cmd_gc(None)
+    assert _count(m, "SELECT COUNT(*) FROM messages") == 0
 
 
 def test_purge_drops_unread_broadcast_after_ttl(m):

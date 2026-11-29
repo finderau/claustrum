@@ -52,6 +52,7 @@ DB_PATH = DB_DIR / "state.db"
 STALE_SECONDS = 432000   # 5 days without heartbeat = stale
 CLEANUP_SECONDS = 432000 # 5 days = remove done/stale sessions
 BROADCAST_TTL_SECONDS = 86400  # an unread broadcast older than this is dropped, not shown
+BROADCAST_READ_GRACE_SECONDS = 600  # a broadcast every recipient has read is kept this long
 DUPLICATE_WORK_SECONDS = 604800  # recent opening briefs remain visible after a session exits
 ABANDONED_ACTIVE_SECONDS = 86400  # 24h: inactive sessions drop to paused
 PLACEHOLDER_SETTLE_SECONDS = 600  # a tmux- placeholder the hook hasn't replaced by now is the session
@@ -1836,9 +1837,6 @@ def get_db():
 
 
 def _init_schema(db):
-    had_recipients = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_recipients'"
-    ).fetchone()
     db.executescript("""
         BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS sessions (
@@ -1879,6 +1877,12 @@ def _init_schema(db):
             claimed_at   REAL NOT NULL,
             PRIMARY KEY (filepath, uid)
         );
+
+        -- Read under the write lock, so only one process backfills (below).
+        DROP TABLE IF EXISTS temp.recipients_existed;
+        CREATE TEMP TABLE recipients_existed AS
+            SELECT 1 AS x FROM main.sqlite_master
+            WHERE type = 'table' AND name = 'message_recipients';
 
         -- A broadcast (to_uid IS NULL) gets one row per recipient at send time,
         -- read per session. Directed messages keep using messages.read_at. A
@@ -2095,6 +2099,8 @@ def _init_schema(db):
         db.execute("UPDATE sessions SET private_explicit = 1 WHERE COALESCE(private, 0) != 0")
     # An unread broadcast written before message_recipients existed has no
     # recipient rows; every live session other than its sender becomes one.
+    had_recipients = db.execute("SELECT 1 FROM temp.recipients_existed").fetchone()
+    db.execute("DROP TABLE temp.recipients_existed")
     if not had_recipients:
         db.execute(f"""
             INSERT OR IGNORE INTO message_recipients (message_id, uid)
@@ -2440,6 +2446,7 @@ def _clean_stale(db, now):
     # verified-gone (reaped by _reap_dead), so drop them right away rather than
     # waiting out CLEANUP_SECONDS — their uid never returns.
     old = now - CLEANUP_SECONDS
+    _purge_messages(db, old)
     db.execute("DELETE FROM sessions WHERE status = 'dead'")
     # 'superseded' (a retired pane predecessor) is kept on the retention timer,
     # not dropped like 'dead' — the transcript→topic nugget-miner still joins on
@@ -2448,7 +2455,6 @@ def _clean_stale(db, now):
         "DELETE FROM sessions WHERE last_seen < ? AND status IN ('stale','done','superseded')",
         (old,),
     )
-    _purge_messages(db, old)
     db.execute("DELETE FROM overlap_gate_runs WHERE ran_at < ?", (old,))
     db.execute("DELETE FROM overlap_shown WHERE shown_at < ?", (old,))
 
@@ -2489,9 +2495,10 @@ def _insert_message(db, from_uid, to_uid, mtype, body, now=None):
 
 
 def _purge_messages(db, cutoff):
-    """Delete read messages older than `cutoff`, and recipient rows left behind.
-    A broadcast is read once no recipient has it pending, and is dropped after
-    BROADCAST_TTL_SECONDS either way so a recipient that never returns can't pin it."""
+    """Delete directed messages read before `cutoff`, broadcasts no recipient
+    has pending (after a short grace) or past BROADCAST_TTL_SECONDS, and the
+    recipient rows left behind."""
+    now = time.time()
     removed = db.execute(
         f"""
         DELETE FROM messages WHERE id IN (
@@ -2502,7 +2509,7 @@ def _purge_messages(db, cutoff):
                         OR (m.created_at < ? AND NOT {_BROADCAST_PENDING})))
         )
         """,
-        (cutoff, time.time() - BROADCAST_TTL_SECONDS, cutoff),
+        (cutoff, now - BROADCAST_TTL_SECONDS, now - BROADCAST_READ_GRACE_SECONDS),
     ).rowcount
     db.execute(
         "DELETE FROM message_recipients WHERE message_id NOT IN (SELECT id FROM messages)"
@@ -2981,11 +2988,16 @@ def _retire_pane_predecessors(db, uid, host, boot, pane, inherit_classification=
     for p in preds:
         db.execute("UPDATE sessions SET status = 'superseded' WHERE uid = ?", (p["uid"],))
         db.execute("DELETE FROM claims WHERE uid = ?", (p["uid"],))
-        db.execute(
-            "INSERT OR IGNORE INTO message_recipients (message_id, uid) "
-            "SELECT message_id, ? FROM message_recipients WHERE uid = ? AND read_at IS NULL",
-            (uid, p["uid"]),
-        )
+    # The pane's previous agents hand their unread broadcasts on, including one
+    # the heartbeat already reaped before this session registered.
+    db.execute(
+        "INSERT OR IGNORE INTO message_recipients (message_id, uid) "
+        "SELECT r.message_id, ? FROM message_recipients r "
+        "WHERE r.read_at IS NULL AND (r.uid IN (SELECT value FROM json_each(?)) "
+        "  OR r.uid IN (SELECT uid FROM sessions WHERE tmux_pane = ? AND host = ? "
+        "               AND boot_id = ? AND uid != ? AND status = 'dead'))",
+        (uid, json.dumps([p["uid"] for p in preds]), pane, host, boot, uid),
+    )
 
 
 AGENT_CLIS = {"claude", "codex", "gemini", "agy", "qwen"}
@@ -5335,8 +5347,7 @@ def hook_post_tool(_args):
 
     # Only broadcast if someone else is listening
     others = db.execute(
-        "SELECT COUNT(*) as cnt FROM sessions "
-        "WHERE uid != ? AND status = 'active' AND uid NOT LIKE 'tmux-%'",
+        f"SELECT COUNT(*) as cnt FROM sessions s WHERE s.uid != ? AND {_BROADCAST_RECIPIENT}",
         (uid,),
     ).fetchone()
 
@@ -7097,11 +7108,12 @@ def cmd_gc(_args):
 
     _reap_dead(db, now)
     _clean_stale(db, now)
+    old = now - 600
+    # Before the delete: a finished recipient must still read as finished.
+    msgs = _purge_messages(db, old)
     removed = db.execute(
         "DELETE FROM sessions WHERE status IN ('stale', 'done', 'dead')"
     ).rowcount
-    old = now - 600
-    msgs = _purge_messages(db, old)
     orphaned = db.execute(
         """
         DELETE FROM claims
@@ -7121,10 +7133,11 @@ def cmd_reset(args):
     """Nuclear option — clear everything."""
     db = get_db()
     db.executescript(
+        "BEGIN IMMEDIATE; "
         "DELETE FROM sessions; DELETE FROM messages; DELETE FROM message_recipients; "
         "DELETE FROM claims; "
         "DELETE FROM overlap_gate_runs; DELETE FROM overlap_shown; "
-        "DELETE FROM work_starts;"
+        "DELETE FROM work_starts; COMMIT;"
     )
     db.close()
     print("Claustrum reset. All sessions, messages, and claims cleared.")

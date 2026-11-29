@@ -196,9 +196,10 @@ def test_reconnect_restores_context_without_restart(cli, monkeypatch):
 def test_clean_collision_names_files_not_tasks(cli, monkeypatch):
     m, _ = cli
     _register(m, CLEAN_UID, "clean")
+    _start_session(m, CLEAN_UID)
     _add_peer(m)
+    assert _unread(m, CLEAN_UID) == 1
     db = m.get_db()
-    m._ensure_session(db, CLEAN_UID, "/tmp/x")
     now = m.time.time()
     db.execute("INSERT INTO claims (filepath, uid, claimed_at) VALUES ('/r/a.py', ?, ?)",
                (CLEAN_UID, now))
@@ -212,6 +213,7 @@ def test_clean_collision_names_files_not_tasks(cli, monkeypatch):
     assert "peer-session" not in out
     assert "peer secret plan" not in out
     assert "peer message body" not in out
+    assert _unread(m, CLEAN_UID) == 1
 
 
 def test_event_match_ignores_case(cli):
