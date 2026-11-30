@@ -3007,15 +3007,17 @@ def _retire_pane_predecessors(db, uid, host, boot, pane, inherit_classification=
 
 def _hand_off_broadcasts(db, successor, predecessors):
     """Move the unread broadcasts of a pane's previous agents to `successor`,
-    so a relaunch in the pane reads what its predecessor never did. Caller commits."""
+    so a relaunch in the pane reads what its predecessor never did, except the
+    ones `successor` sent itself. Caller commits."""
     if not predecessors:
         return
     handed_off = json.dumps(predecessors)
     db.execute(
         "INSERT OR IGNORE INTO message_recipients (message_id, uid) "
         "SELECT message_id, ? FROM message_recipients "
-        "WHERE read_at IS NULL AND uid IN (SELECT value FROM json_each(?))",
-        (successor, handed_off),
+        "WHERE read_at IS NULL AND uid IN (SELECT value FROM json_each(?)) "
+        "AND message_id NOT IN (SELECT id FROM messages WHERE from_uid = ?)",
+        (successor, handed_off, successor),
     )
     db.execute(
         "DELETE FROM message_recipients "

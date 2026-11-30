@@ -221,6 +221,22 @@ def test_heartbeat_retire_hands_unread_broadcasts_to_pane_successor(m, monkeypat
     assert _count(m, "SELECT COUNT(*) FROM message_recipients WHERE uid = 'before'") == 0
 
 
+def test_successor_is_not_handed_its_own_broadcast(m, monkeypatch):
+    monkeypatch.setattr(m, "_host", lambda: "host-1")
+    monkeypatch.setattr(m, "_boot_id", lambda: "boot-1")
+    monkeypatch.setattr(m, "_is_live_peer", lambda *a, **k: True)
+    monkeypatch.setenv("TMUX_PANE", "%5")
+    _start(m, "before", "after")
+    _send(m, "after", "all", "pushed the fix")
+    db = m.get_db()
+    db.execute("UPDATE sessions SET status = 'done' WHERE uid = 'before'")
+    db.commit()
+    db.close()
+    assert _heartbeat_retire(m) == ["before"]
+    assert _read(m, "after") == []
+    assert _count(m, "SELECT COUNT(*) FROM message_recipients WHERE uid = 'before'") == 0
+
+
 def test_heartbeat_retire_relays_through_placeholder(m, monkeypatch):
     _pane_with_live_predecessor(m, monkeypatch, "tmux-host-1-%5-1")
     assert _heartbeat_retire(m) == ["before"]
