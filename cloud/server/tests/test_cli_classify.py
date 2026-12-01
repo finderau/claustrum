@@ -1132,16 +1132,17 @@ def test_classification_survives_process_exit_and_same_uid_resume(monkeypatch, t
     monkeypatch.setattr(cli.os, "getppid", lambda: 20)
     with cli.get_db() as db:
         cli._ensure_session(db, uid)
-        row = db.execute("SELECT status, domain, topic, classify_locked FROM sessions "
+        row = db.execute("SELECT status, domain, topic, classify_locked, last_seen FROM sessions "
                          "WHERE uid = ?", (uid,)).fetchone()
-        assert tuple(row) == ("active", "conductor", "clean-rooms", 1)
+        status, domain, topic, locked, last_seen = row
+        assert (status, domain, topic, locked) == ("active", "conductor", "clean-rooms", 1)
 
     assert cli.run_classification_skill(uid) == (None, None)
 
     monkeypatch.setattr(cli, "_pid_alive", lambda *_: False)
     with cli.get_db() as db:
         assert cli._reap_dead(db, now) == [uid]
-        cli._clean_stale(db, now + cli.CLEANUP_SECONDS + 10)
+        cli._clean_stale(db, last_seen + cli.CLEANUP_SECONDS + 1)
         assert db.execute("SELECT 1 FROM sessions WHERE uid = ?", (uid,)).fetchone() is None
 
 

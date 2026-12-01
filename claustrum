@@ -2444,10 +2444,10 @@ def _clean_stale(db, now):
         )
         db.execute("DELETE FROM claims WHERE uid = ?", (s["uid"],))
 
-    # A dead process can resume with the same conversation UID (Conductor rich
-    # turns do this). Keep its established classification on the retention timer
-    # so the next check-in reopens the same row and preserves its lock. Unread
-    # broadcasts can outlive the process and transfer to a pane successor.
+    # A conversation can check in again after its recorded process dies. Keep
+    # its established classification on the retention timer so that check-in
+    # reopens the same row and preserves its lock. Unread broadcasts can
+    # outlive the process and transfer to a pane successor.
     old = now - CLEANUP_SECONDS
     _purge_messages(db, old)
     db.execute(
