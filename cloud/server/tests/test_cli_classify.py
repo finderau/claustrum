@@ -1123,6 +1123,8 @@ def test_classification_survives_process_exit_and_same_uid_resume(monkeypatch, t
         cli._ensure_session(db, uid)
         cli._set_local_topic(db, uid, "clean-rooms", cli.CLASSIFY_SKILL_CONF,
                              domain="conductor", lock=True)
+        db.execute("UPDATE sessions SET last_seen = ? WHERE uid = ?",
+                   (now - cli.CLEANUP_SECONDS - 1, uid))
         assert cli._reap_dead(db, now) == [uid]
         cli._clean_stale(db, now)
         row = db.execute("SELECT status FROM sessions WHERE uid = ?", (uid,)).fetchone()
@@ -1132,17 +1134,17 @@ def test_classification_survives_process_exit_and_same_uid_resume(monkeypatch, t
     monkeypatch.setattr(cli.os, "getppid", lambda: 20)
     with cli.get_db() as db:
         cli._ensure_session(db, uid)
-        row = db.execute("SELECT status, domain, topic, classify_locked, last_seen FROM sessions "
+        row = db.execute("SELECT status, domain, topic, classify_locked FROM sessions "
                          "WHERE uid = ?", (uid,)).fetchone()
-        status, domain, topic, locked, last_seen = row
-        assert (status, domain, topic, locked) == ("active", "conductor", "clean-rooms", 1)
+        assert tuple(row) == ("active", "conductor", "clean-rooms", 1)
 
     assert cli.run_classification_skill(uid) == (None, None)
 
     monkeypatch.setattr(cli, "_pid_alive", lambda *_: False)
     with cli.get_db() as db:
-        assert cli._reap_dead(db, now) == [uid]
-        cli._clean_stale(db, last_seen + cli.CLEANUP_SECONDS + 1)
+        reaped_at = cli.time.time()
+        assert cli._reap_dead(db, reaped_at) == [uid]
+        cli._clean_stale(db, reaped_at + cli.CLEANUP_SECONDS + 1)
         assert db.execute("SELECT 1 FROM sessions WHERE uid = ?", (uid,)).fetchone() is None
 
 
