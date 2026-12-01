@@ -41,7 +41,7 @@ def cli(tmp_path, monkeypatch):
     monkeypatch.setattr(claustrum, "DB_DIR", tmp_path)
     monkeypatch.setattr(claustrum, "DB_PATH", tmp_path / "state.db")
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    for k in ("CLAUSTRUM_NO_INJECT", "WA_CLEAN_SESSION"):
+    for k in ("CLAUSTRUM_NO_INJECT", "WA_CLEAN_SESSION", "TMUX_PANE"):
         monkeypatch.delenv(k, raising=False)
     calls = {"checkin": 0, "list": 0, "inbox": 0}
 
@@ -88,9 +88,14 @@ def _add_peer(m, task="peer secret plan"):
     m._ensure_session(db, "peer-uid-1", "/tmp/x")
     db.execute("UPDATE sessions SET status = 'active', last_seen = ?, task = ?, "
                "label = 'peer-session' WHERE uid = 'peer-uid-1'", (m.time.time(), task))
-    db.execute("INSERT INTO messages (from_uid, to_uid, type, body, created_at) "
-               "VALUES ('peer-uid-1', NULL, 'info', 'peer message body', ?)",
-               (m.time.time(),))
+    m._insert_message(db, "peer-uid-1", None, "info", "peer message body")
+    db.commit()
+    db.close()
+
+
+def _start_session(m, uid):
+    db = m.get_db()
+    m._ensure_session(db, uid, "/tmp/x")
     db.commit()
     db.close()
 
@@ -98,9 +103,7 @@ def _add_peer(m, task="peer secret plan"):
 def _unread(m, uid):
     db = m.get_db()
     try:
-        return db.execute(
-            "SELECT COUNT(*) AS n FROM messages WHERE read_at IS NULL AND from_uid != ?",
-            (uid,)).fetchone()["n"]
+        return len(m._unread_messages(db, uid))
     finally:
         db.close()
 
@@ -162,6 +165,7 @@ def test_other_conversations_rows_ignored(cli):
 def test_clean_prompt_hides_peers_and_keeps_messages_unread(cli, monkeypatch):
     m, calls = cli
     _register(m, CLEAN_UID, "clean")
+    _start_session(m, CLEAN_UID)
     _add_peer(m)
     m.cmd_cloud_sync(types.SimpleNamespace(uid=CLEAN_UID, cwd="/tmp/x"))
     out = _run_prompt(m, monkeypatch, CLEAN_UID)
@@ -180,6 +184,7 @@ def test_reconnect_restores_context_without_restart(cli, monkeypatch):
     m, _ = cli
     monkeypatch.setenv("CLAUSTRUM_NO_INJECT", "1")
     _register(m, CLEAN_UID, "clean")
+    _start_session(m, CLEAN_UID)
     _add_peer(m)
     assert "peer-session" not in _run_prompt(m, monkeypatch, CLEAN_UID)
     _register(m, CLEAN_UID, "reconnected")
@@ -191,9 +196,10 @@ def test_reconnect_restores_context_without_restart(cli, monkeypatch):
 def test_clean_collision_names_files_not_tasks(cli, monkeypatch):
     m, _ = cli
     _register(m, CLEAN_UID, "clean")
+    _start_session(m, CLEAN_UID)
     _add_peer(m)
+    assert _unread(m, CLEAN_UID) == 1
     db = m.get_db()
-    m._ensure_session(db, CLEAN_UID, "/tmp/x")
     now = m.time.time()
     db.execute("INSERT INTO claims (filepath, uid, claimed_at) VALUES ('/r/a.py', ?, ?)",
                (CLEAN_UID, now))
@@ -207,6 +213,7 @@ def test_clean_collision_names_files_not_tasks(cli, monkeypatch):
     assert "peer-session" not in out
     assert "peer secret plan" not in out
     assert "peer message body" not in out
+    assert _unread(m, CLEAN_UID) == 1
 
 
 def test_event_match_ignores_case(cli):

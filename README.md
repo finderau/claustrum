@@ -157,7 +157,7 @@ What's loud vs quiet:
 - **Collisions** — another live session has claimed a file *you've* also claimed. The only place per-session detail is spent, because it's the one thing needing attention.
 - **Potential clash** — other live sessions in your exact working dir (e.g. a shared worktree). Suppressed at the monorepo root, where everyone co-tenants. `claustrum show <name>` drills into any session on demand.
 - **Roster** — one line each (`⠂` active / `⠐` idle), most-recent first, capped; the rest collapse to a count.
-- **Messages** — directed messages (info / breaking-change) verbatim; the per-edit `file-change` broadcasts collapse to a single deduped line.
+- **Messages** — directed messages (info / breaking-change) verbatim; the per-edit `file-change` broadcasts collapse to a single deduped line. Each message shows once per session: a broadcast reaches every session that was active, stale or paused when it was sent, except the sender and heartbeat placeholders (a relaunch in the same pane inherits its predecessor's unread ones), and one session reading it doesn't hide it from the others. An unread broadcast is dropped after 24h.
 
 Session names come from the tmux session name (set via `tmux rename-session`). If no other sessions are alive, Claustrum is silent. Zero noise.
 
@@ -287,6 +287,7 @@ The installer is idempotent — run it again to update hook paths after moving t
   │                                                  │
   │  sessions:  who's alive, what they're doing      │
   │  messages:  directed and broadcast notifications │
+  │  message_recipients: broadcast reads per session │
   │  claims:    file-level exclusive locks           │
   └─────────────────────────────────────────────────┘
 ```
