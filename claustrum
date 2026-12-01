@@ -2107,10 +2107,10 @@ def _init_schema(db):
         db.execute(f"""
             INSERT OR IGNORE INTO message_recipients (message_id, uid)
             SELECT m.id, s.uid FROM messages m JOIN sessions s
-            WHERE m.to_uid IS NULL AND m.read_at IS NULL
+            WHERE m.to_uid IS NULL AND m.read_at IS NULL AND m.created_at >= ?
               AND NOT EXISTS (SELECT 1 FROM message_recipients r WHERE r.message_id = m.id)
               AND s.uid IS NOT m.from_uid AND {_BROADCAST_RECIPIENT}
-        """)
+        """, (time.time() - BROADCAST_TTL_SECONDS,))
     db.execute(f"PRAGMA user_version = {_schema_version()}")
     db.commit()
 

@@ -383,9 +383,13 @@ def test_upgrade_backfills_unread_broadcasts_and_keeps_read_ones_read(m):
             VALUES ('x', NULL, 'unread before upgrade', {t});
         INSERT INTO messages (from_uid, to_uid, body, created_at)
             VALUES ('x', 'a', 'directed before upgrade', {t});
+        INSERT INTO messages (from_uid, to_uid, body, created_at)
+            VALUES ('x', NULL, 'expired before upgrade', {t - m.BROADCAST_TTL_SECONDS});
     """)
     con.commit()
     con.close()
+    assert _count(m, "SELECT COUNT(*) FROM message_recipients r JOIN messages m "
+                     "ON m.id = r.message_id WHERE m.body = 'expired before upgrade'") == 0
     assert _read(m, "a") == ["unread before upgrade", "directed before upgrade"]
     assert _read(m, "b") == ["unread before upgrade"]
     assert _read(m, "x") == []
