@@ -3031,8 +3031,10 @@ def _retire_superseded_panes(db):
     'superseded'. Those from the same host and boot hand their unread broadcasts
     to the pane's live row: a real uid over a placeholder (which relays them on
     at the real session's checkin), and the longest-running of live peers. A
-    pane id reused across a reboot is another lineage, so it gets nothing.
-    Returns the retired uids. Caller commits."""
+    pane id reused across a reboot is another lineage, so it gets nothing. A row
+    whose host or boot is unknown can't be matched, so while it still has unread
+    broadcasts it stays as it is and they wait out their TTL instead of being
+    purged. Returns the retired uids. Caller commits."""
     successor_by_pane = {}
     for r in db.execute(
         "SELECT tmux_pane, uid, host, boot_id FROM sessions "
@@ -3047,15 +3049,33 @@ def _retire_superseded_panes(db):
             "WHERE tmux_pane = ? AND status IN ('stale', 'done')",
             (pane,),
         ).fetchall()
+        lineage, unrelated = [], []
         for p in preds:
-            db.execute("UPDATE sessions SET status = 'superseded' WHERE uid = ?", (p["uid"],))
-            db.execute("DELETE FROM claims WHERE uid = ?", (p["uid"],))
-        lineage = [p["uid"] for p in preds
-                   if successor["host"] and successor["boot_id"]
-                   and (p["host"], p["boot_id"]) == (successor["host"], successor["boot_id"])]
+            if _same_lineage(p, successor):
+                lineage.append(p["uid"])
+            elif _lineage_known(p, successor) or not _has_pending_broadcasts(db, p["uid"]):
+                unrelated.append(p["uid"])
+        for p_uid in lineage + unrelated:
+            db.execute("UPDATE sessions SET status = 'superseded' WHERE uid = ?", (p_uid,))
+            db.execute("DELETE FROM claims WHERE uid = ?", (p_uid,))
         _hand_off_broadcasts(db, successor["uid"], lineage)
-        retired.extend(p["uid"] for p in preds)
+        retired.extend(lineage + unrelated)
     return retired
+
+
+def _lineage_known(a, b):
+    return all((a["host"], a["boot_id"], b["host"], b["boot_id"]))
+
+
+def _same_lineage(a, b):
+    return _lineage_known(a, b) and (a["host"], a["boot_id"]) == (b["host"], b["boot_id"])
+
+
+def _has_pending_broadcasts(db, uid):
+    return db.execute(
+        "SELECT 1 FROM message_recipients WHERE uid = ? AND read_at IS NULL LIMIT 1",
+        (uid,),
+    ).fetchone() is not None
 
 
 AGENT_CLIS = {"claude", "codex", "gemini", "agy", "qwen"}

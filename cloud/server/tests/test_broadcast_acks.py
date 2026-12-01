@@ -266,6 +266,28 @@ def test_heartbeat_retire_gives_nothing_to_a_pane_reused_after_reboot(m, monkeyp
     assert _read(m, "after") == []
 
 
+def test_heartbeat_retire_keeps_a_predecessor_of_unknown_boot_pending(m, monkeypatch):
+    _pane_with_live_predecessor(m, monkeypatch, "after")
+    db = m.get_db()
+    db.execute("UPDATE sessions SET boot_id = NULL WHERE uid = 'before'")
+    db.commit()
+    db.close()
+    assert _heartbeat_retire(m) == []
+    assert _count(m, "SELECT COUNT(*) FROM messages") == 1
+    assert _count(m, "SELECT COUNT(*) FROM message_recipients "
+                     "WHERE uid = 'before' AND read_at IS NULL") == 1
+
+
+def test_heartbeat_retire_supersedes_unknown_boot_with_nothing_pending(m, monkeypatch):
+    _pane_with_live_predecessor(m, monkeypatch, "after")
+    db = m.get_db()
+    db.execute("UPDATE sessions SET boot_id = NULL WHERE uid = 'before'")
+    db.execute("UPDATE message_recipients SET read_at = 1 WHERE uid = 'before'")
+    db.commit()
+    db.close()
+    assert _heartbeat_retire(m) == ["before"]
+
+
 def test_heartbeat_retire_prefers_the_longest_running_live_peer(m, monkeypatch):
     _pane_with_live_predecessor(m, monkeypatch, "after")
     _start(m, "headless")
