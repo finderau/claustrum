@@ -427,7 +427,10 @@ coverage up when no classify CLI is configured.
    nothing; only a genuine miss mints via `propose-domain` / `propose-topic`. It
    writes `classify-self` at `CLASSIFY_SKILL_CONF` and only
    the resulting `(domain, topic)` is retained — the token-heavy pick/propose
-   reasoning stays in the sub-process (the main session pays ~nothing). The LLM is
+   reasoning stays in the sub-process (the main session pays ~nothing). If the
+   session process exits, Claustrum retains its established classification for
+   five days so a resume with the same conversation ID keeps it. This covers
+   Conductor rich turns, which can run in separate processes. The LLM is
    a pure JSON judge (`CLAUSTRUM_CLASSIFY_CMD`, any cheap CLI; run with
    `CLAUSTRUM_PRIVATE=1` as a recursion guard) so it works across every agent.
    Bounded: a judge failure spends an attempt and, after `CLASSIFY_SKILL_ATTEMPTS`,
