@@ -1893,6 +1893,8 @@ def _init_schema(db):
             read_at      REAL,
             PRIMARY KEY (message_id, uid)
         );
+        CREATE INDEX IF NOT EXISTS idx_message_recipients_uid
+            ON message_recipients(uid, read_at);
 
         CREATE INDEX IF NOT EXISTS idx_messages_to
             ON messages(to_uid, read_at);
@@ -2531,9 +2533,8 @@ def _unread_messages(db, uid):
         WHERE m.read_at IS NULL
           AND ((m.to_uid = ? AND m.from_uid != ?)
                OR (m.to_uid IS NULL AND m.created_at >= ?
-                   AND EXISTS (SELECT 1 FROM message_recipients r
-                               WHERE r.message_id = m.id AND r.uid = ?
-                                 AND r.read_at IS NULL)))
+                   AND m.id IN (SELECT message_id FROM message_recipients
+                                WHERE uid = ? AND read_at IS NULL)))
         ORDER BY m.created_at, m.id
         """,
         (uid, uid, time.time() - BROADCAST_TTL_SECONDS, uid),
@@ -2544,15 +2545,17 @@ def _mark_read(db, uid, messages, now):
     """Mark exactly the messages `uid` was shown: directed ones on the row,
     broadcasts on its own recipient row so other recipients still see them."""
     directed = [(now, m["id"]) for m in messages if m["to_uid"] is not None]
-    broadcast = [(now, m["id"], uid) for m in messages if m["to_uid"] is None]
+    broadcast = [m["id"] for m in messages if m["to_uid"] is None]
     db.executemany(
         "UPDATE messages SET read_at = ? WHERE id = ? AND read_at IS NULL", directed
     )
-    db.executemany(
-        "UPDATE message_recipients SET read_at = ? "
-        "WHERE message_id = ? AND uid = ? AND read_at IS NULL",
-        broadcast,
-    )
+    if broadcast:
+        db.execute(
+            "UPDATE message_recipients SET read_at = ? "
+            "WHERE uid = ? AND read_at IS NULL "
+            "AND message_id IN (SELECT value FROM json_each(?))",
+            (now, uid, json.dumps(broadcast)),
+        )
 
 
 def _get_session_label():
@@ -2999,18 +3002,60 @@ def _retire_pane_predecessors(db, uid, host, boot, pane, inherit_classification=
         "AND uid != ? AND status = 'dead'",
         (pane, host, boot, uid),
     )]
-    handed_off = json.dumps([p["uid"] for p in preds] + reaped)
+    _hand_off_broadcasts(db, uid, [p["uid"] for p in preds] + reaped)
+
+
+def _hand_off_broadcasts(db, successor, predecessors):
+    """Move the unread broadcasts of a pane's previous agents to `successor`,
+    so a relaunch in the pane reads what its predecessor never did, except the
+    ones `successor` sent itself. Caller commits."""
+    if not predecessors:
+        return
+    handed_off = json.dumps(predecessors)
     db.execute(
         "INSERT OR IGNORE INTO message_recipients (message_id, uid) "
         "SELECT message_id, ? FROM message_recipients "
-        "WHERE read_at IS NULL AND uid IN (SELECT value FROM json_each(?))",
-        (uid, handed_off),
+        "WHERE read_at IS NULL AND uid IN (SELECT value FROM json_each(?)) "
+        "AND message_id NOT IN (SELECT id FROM messages WHERE from_uid = ?)",
+        (successor, handed_off, successor),
     )
     db.execute(
         "DELETE FROM message_recipients "
         "WHERE read_at IS NULL AND uid IN (SELECT value FROM json_each(?))",
         (handed_off,),
     )
+
+
+def _retire_superseded_panes(db):
+    """Mark every 'stale'/'done' row sharing a live active row's pane
+    'superseded'. Those from the same host and boot hand their unread broadcasts
+    to the pane's live row: a real uid over a placeholder (which relays them on
+    at the real session's checkin), and the longest-running of live peers. A
+    pane id reused across a reboot is another lineage, so it gets nothing.
+    Returns the retired uids. Caller commits."""
+    successor_by_pane = {}
+    for r in db.execute(
+        "SELECT tmux_pane, uid, host, boot_id FROM sessions "
+        "WHERE status = 'active' AND tmux_pane IS NOT NULL "
+        "ORDER BY uid LIKE 'tmux-%', started_at"
+    ).fetchall():
+        successor_by_pane.setdefault(r["tmux_pane"], r)
+    retired = []
+    for pane, successor in successor_by_pane.items():
+        preds = db.execute(
+            "SELECT uid, host, boot_id FROM sessions "
+            "WHERE tmux_pane = ? AND status IN ('stale', 'done')",
+            (pane,),
+        ).fetchall()
+        for p in preds:
+            db.execute("UPDATE sessions SET status = 'superseded' WHERE uid = ?", (p["uid"],))
+            db.execute("DELETE FROM claims WHERE uid = ?", (p["uid"],))
+        lineage = [p["uid"] for p in preds
+                   if successor["host"] and successor["boot_id"]
+                   and (p["host"], p["boot_id"]) == (successor["host"], successor["boot_id"])]
+        _hand_off_broadcasts(db, successor["uid"], lineage)
+        retired.extend(p["uid"] for p in preds)
+    return retired
 
 
 AGENT_CLIS = {"claude", "codex", "gemini", "agy", "qwen"}
@@ -6041,26 +6086,9 @@ def cmd_heartbeat(args):
     # concurrent sessions). Any non-active row sharing a live active row's pane
     # is a superseded predecessor of that lineage. Cleans rows predating the
     # per-checkin _retire_pane_predecessors guard.
-    retired = []
-    if not target:
-        live_by_pane = {
-            p for (p,) in db.execute(
-                "SELECT DISTINCT tmux_pane FROM sessions "
-                "WHERE status = 'active' AND tmux_pane IS NOT NULL"
-            ).fetchall()
-        }
-        for pane in live_by_pane:
-            preds = db.execute(
-                "SELECT uid FROM sessions "
-                "WHERE tmux_pane = ? AND status IN ('stale', 'done')",
-                (pane,),
-            ).fetchall()
-            for p in preds:
-                db.execute("UPDATE sessions SET status = 'superseded' WHERE uid = ?", (p["uid"],))
-                db.execute("DELETE FROM claims WHERE uid = ?", (p["uid"],))
-                retired.append(p["uid"])
-        if retired:
-            db.commit()
+    retired = [] if target else _retire_superseded_panes(db)
+    if retired:
+        db.commit()
 
     # Reconcile membership (full heartbeat only — never on a scoped reattach):
     # reap sessions whose tmux pane is gone so a QUIT session leaves the board

@@ -984,6 +984,7 @@ def test_retire_pane_predecessors_skips_generic_label():
         "tmux_pane TEXT, host TEXT, boot_id TEXT, classify_locked INTEGER, pid INTEGER)"
     )
     db.execute("CREATE TABLE claims (uid TEXT, path TEXT)")
+    db.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, from_uid TEXT)")
     db.execute("CREATE TABLE message_recipients (message_id INTEGER, uid TEXT, "
                "read_at REAL, PRIMARY KEY (message_id, uid))")
     # Predecessor with classified topic
@@ -1044,6 +1045,7 @@ def test_retire_pane_predecessors_inherits_from_paused_row():
         "tmux_pane TEXT, host TEXT, boot_id TEXT, classify_locked INTEGER, pid INTEGER)"
     )
     db.execute("CREATE TABLE claims (uid TEXT, path TEXT)")
+    db.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, from_uid TEXT)")
     db.execute("CREATE TABLE message_recipients (message_id INTEGER, uid TEXT, "
                "read_at REAL, PRIMARY KEY (message_id, uid))")
     db.execute(
@@ -1078,6 +1080,7 @@ def test_retire_pane_predecessors_unlocks_placeholder_inheritance():
         "tmux_pane TEXT, host TEXT, boot_id TEXT, classify_locked INTEGER, pid INTEGER)"
     )
     db.execute("CREATE TABLE claims (uid TEXT, path TEXT)")
+    db.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, from_uid TEXT)")
     db.execute("CREATE TABLE message_recipients (message_id INTEGER, uid TEXT, "
                "read_at REAL, PRIMARY KEY (message_id, uid))")
     db.execute(

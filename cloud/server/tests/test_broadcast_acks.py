@@ -183,6 +183,101 @@ def test_pane_successor_inherits_from_reaped_predecessor(m, monkeypatch):
     assert _read(m, "after") == ["renamed UserService"]
 
 
+def _pane_with_live_predecessor(m, monkeypatch, successor):
+    """'before' is still running in pane %5 when `successor` registers there,
+    so the checkin can't retire it; then it ends. Returns with a broadcast
+    'before' never read, sent before `successor` existed."""
+    monkeypatch.setattr(m, "_host", lambda: "host-1")
+    monkeypatch.setattr(m, "_boot_id", lambda: "boot-1")
+    monkeypatch.setattr(m, "_is_live_peer", lambda *a, **k: True)
+    monkeypatch.setenv("TMUX_PANE", "%5")
+    _start(m, "before")
+    monkeypatch.delenv("TMUX_PANE")
+    _start(m, "sender")
+    _send(m, "sender", "all", "renamed UserService", at=m.time.time() - 900)
+    monkeypatch.setenv("TMUX_PANE", "%5")
+    _start(m, successor)
+    db = m.get_db()
+    assert db.execute("SELECT status FROM sessions WHERE uid = 'before'").fetchone()[0] \
+        == "active"
+    db.execute("UPDATE sessions SET status = 'done' WHERE uid = 'before'")
+    db.commit()
+    db.close()
+
+
+def _heartbeat_retire(m):
+    db = m.get_db()
+    retired = m._retire_superseded_panes(db)
+    m._purge_messages(db, m.time.time() - m.CLEANUP_SECONDS)
+    db.commit()
+    db.close()
+    return retired
+
+
+def test_heartbeat_retire_hands_unread_broadcasts_to_pane_successor(m, monkeypatch):
+    _pane_with_live_predecessor(m, monkeypatch, "after")
+    assert _heartbeat_retire(m) == ["before"]
+    assert _read(m, "after") == ["renamed UserService"]
+    assert _count(m, "SELECT COUNT(*) FROM message_recipients WHERE uid = 'before'") == 0
+
+
+def test_successor_is_not_handed_its_own_broadcast(m, monkeypatch):
+    monkeypatch.setattr(m, "_host", lambda: "host-1")
+    monkeypatch.setattr(m, "_boot_id", lambda: "boot-1")
+    monkeypatch.setattr(m, "_is_live_peer", lambda *a, **k: True)
+    monkeypatch.setenv("TMUX_PANE", "%5")
+    _start(m, "before", "after")
+    _send(m, "after", "all", "pushed the fix")
+    db = m.get_db()
+    db.execute("UPDATE sessions SET status = 'done' WHERE uid = 'before'")
+    db.commit()
+    db.close()
+    assert _heartbeat_retire(m) == ["before"]
+    assert _read(m, "after") == []
+    assert _count(m, "SELECT COUNT(*) FROM message_recipients WHERE uid = 'before'") == 0
+
+
+def test_heartbeat_retire_relays_through_placeholder(m, monkeypatch):
+    _pane_with_live_predecessor(m, monkeypatch, "tmux-host-1-%5-1")
+    assert _heartbeat_retire(m) == ["before"]
+    monkeypatch.setattr(m, "_is_live_peer", lambda *a, **k: False)
+    _start(m, "after")
+    assert _read(m, "after") == ["renamed UserService"]
+
+
+def test_successor_takes_broadcasts_of_a_predecessor_dedup_reaped(m, monkeypatch):
+    _pane_with_live_predecessor(m, monkeypatch, "after")
+    db = m.get_db()
+    db.execute("UPDATE sessions SET status = 'dead' WHERE uid = 'before'")
+    db.commit()
+    db.close()
+    _heartbeat_retire(m)
+    _start(m, "after")
+    assert _read(m, "after") == ["renamed UserService"]
+
+
+def test_heartbeat_retire_gives_nothing_to_a_pane_reused_after_reboot(m, monkeypatch):
+    _pane_with_live_predecessor(m, monkeypatch, "after")
+    db = m.get_db()
+    db.execute("UPDATE sessions SET boot_id = 'boot-0' WHERE uid = 'before'")
+    db.commit()
+    db.close()
+    assert _heartbeat_retire(m) == ["before"]
+    assert _read(m, "after") == []
+
+
+def test_heartbeat_retire_prefers_the_longest_running_live_peer(m, monkeypatch):
+    _pane_with_live_predecessor(m, monkeypatch, "after")
+    _start(m, "headless")
+    db = m.get_db()
+    db.execute("UPDATE sessions SET started_at = started_at + 60 WHERE uid = 'headless'")
+    db.commit()
+    db.close()
+    _heartbeat_retire(m)
+    assert _read(m, "headless") == []
+    assert _read(m, "after") == ["renamed UserService"]
+
+
 def test_broadcast_past_ttl_is_not_shown(m):
     _start(m, "a", "sender")
     db = m.get_db()
