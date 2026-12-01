@@ -2069,6 +2069,7 @@ def _init_schema(db):
         ("agent", "TEXT"),
         ("end_reason", "TEXT"),
         ("last_activity", "REAL"),
+        ("reaped_at", "REAL"),
         # The checkout of the most recently edited file (canonical repo name,
         # its branch, its toplevel) — where the work is, which cwd may not be.
         ("repo", "TEXT"),
@@ -2423,7 +2424,7 @@ def _reap_dead(db, now):
         # 5) Can't verify (no pane, no pid, tmux down) → leave to the timer.
 
     for uid in dead:
-        db.execute("UPDATE sessions SET status = 'dead' WHERE uid = ?", (uid,))
+        db.execute("UPDATE sessions SET status = 'dead', reaped_at = ? WHERE uid = ?", (now, uid))
         db.execute("DELETE FROM claims WHERE uid = ?", (uid,))
 
     return dead
@@ -2444,16 +2445,19 @@ def _clean_stale(db, now):
         )
         db.execute("DELETE FROM claims WHERE uid = ?", (s["uid"],))
 
-    # Purge old done/stale sessions and read messages. 'dead' sessions are
-    # verified-gone (reaped by _reap_dead), so drop them right away rather than
-    # waiting out CLEANUP_SECONDS — their uid never returns. One with unread
-    # broadcasts is kept until they expire, so a relaunch in its pane inherits them.
+    # A conversation can check in again after its recorded process dies. Keep
+    # its established classification on the retention timer so that check-in
+    # reopens the same row and preserves its lock. Unread broadcasts can
+    # outlive the process and transfer to a pane successor.
     old = now - CLEANUP_SECONDS
     _purge_messages(db, old)
-    db.execute(f"DELETE FROM sessions WHERE status = 'dead' AND {_NO_UNREAD_BROADCASTS}")
-    # 'superseded' (a retired pane predecessor) is kept on the retention timer,
-    # not dropped like 'dead' — the transcript→topic nugget-miner still joins on
-    # its uid, so it needs to outlive the checkin that retired it.
+    db.execute(
+        f"DELETE FROM sessions WHERE status = 'dead' AND {_NO_UNREAD_BROADCASTS} "
+        "AND (COALESCE(reaped_at, last_seen) < ? OR (COALESCE(classify_locked, 0) = 0 "
+        "AND COALESCE(topic_confidence, 0) < ?))",
+        (old, CLASSIFY_CONF_FLOOR),
+    )
+    # The transcript-to-topic join needs retired pane predecessors until expiry.
     db.execute(
         "DELETE FROM sessions WHERE last_seen < ? AND status IN ('stale','done','superseded')",
         (old,),
@@ -6105,7 +6109,7 @@ def cmd_heartbeat(args):
             for r2 in group[1:]:
                 if r2["host"] == host and _is_live_peer(r2, keeper["pid"], boot):
                     continue
-                db.execute("UPDATE sessions SET status = 'dead' WHERE uid = ?", (r2["uid"],))
+                db.execute("UPDATE sessions SET status = 'dead', reaped_at = ? WHERE uid = ?", (now, r2["uid"]))
                 db.execute("DELETE FROM claims WHERE uid = ?", (r2["uid"],))
                 dups.append(r2["uid"])
         if dups:
@@ -7184,7 +7188,7 @@ def cmd_gc(_args):
     msgs = _purge_messages(db, old)
     # A session with unread broadcasts keeps its row (and pane) until they expire.
     removed = db.execute(
-        f"DELETE FROM sessions WHERE status IN ('stale', 'done', 'dead') "
+        f"DELETE FROM sessions WHERE status IN ('stale', 'done') "
         f"AND {_NO_UNREAD_BROADCASTS}"
     ).rowcount
     orphaned = db.execute(

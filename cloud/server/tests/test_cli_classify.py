@@ -1103,6 +1103,51 @@ def test_retire_pane_predecessors_unlocks_placeholder_inheritance():
     db.close()
 
 
+def test_classification_survives_process_exit_and_same_uid_resume(monkeypatch, tmp_path):
+    monkeypatch.setattr(cli, "DB_DIR", tmp_path)
+    monkeypatch.setattr(cli, "DB_PATH", tmp_path / "state.db")
+    monkeypatch.setattr(cli, "_host", lambda: "host1")
+    monkeypatch.setattr(cli, "_boot_id", lambda: "boot1")
+    monkeypatch.setattr(cli, "_live_tmux_panes", lambda: {"%33"})
+    monkeypatch.setattr(cli, "_live_tmux_sessions", lambda: set())
+    monkeypatch.setattr(cli, "_pid_alive", lambda pid, *_: pid == 20)
+    monkeypatch.setattr(cli, "_get_session_label", lambda: "clean-room-followups")
+    monkeypatch.setenv("TMUX_PANE", "%33")
+    monkeypatch.setenv("CLAUSTRUM_CLASSIFY_CMD", "stub")
+    monkeypatch.delenv("CLAUSTRUM_DISABLED", raising=False)
+    monkeypatch.setattr(cli.os, "getppid", lambda: 10)
+    uid = "rich-conversation"
+    now = cli.time.time()
+
+    with cli.get_db() as db:
+        cli._ensure_session(db, uid)
+        cli._set_local_topic(db, uid, "clean-rooms", cli.CLASSIFY_SKILL_CONF,
+                             domain="conductor", lock=True)
+        db.execute("UPDATE sessions SET last_seen = ? WHERE uid = ?",
+                   (now - cli.CLEANUP_SECONDS - 1, uid))
+        assert cli._reap_dead(db, now) == [uid]
+        cli._clean_stale(db, now)
+        row = db.execute("SELECT status FROM sessions WHERE uid = ?", (uid,)).fetchone()
+        assert row and row["status"] == "dead"
+
+    cli.cmd_gc(None)
+    monkeypatch.setattr(cli.os, "getppid", lambda: 20)
+    with cli.get_db() as db:
+        cli._ensure_session(db, uid)
+        row = db.execute("SELECT status, domain, topic, classify_locked FROM sessions "
+                         "WHERE uid = ?", (uid,)).fetchone()
+        assert tuple(row) == ("active", "conductor", "clean-rooms", 1)
+
+    assert cli.run_classification_skill(uid) == (None, None)
+
+    monkeypatch.setattr(cli, "_pid_alive", lambda *_: False)
+    with cli.get_db() as db:
+        reaped_at = cli.time.time()
+        assert cli._reap_dead(db, reaped_at) == [uid]
+        cli._clean_stale(db, reaped_at + cli.CLEANUP_SECONDS + 1)
+        assert db.execute("SELECT 1 FROM sessions WHERE uid = ?", (uid,)).fetchone() is None
+
+
 def test_heartbeat_never_drains_a_live_session(monkeypatch, tmp_path):
     # A placeholder row never sees hook activity, so its last_activity ages past the
     # idle cutoff while its agent is plainly alive. Draining it would flap it to
