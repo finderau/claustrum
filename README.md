@@ -677,6 +677,10 @@ See [`cloud/README.md`](cloud/README.md) for the architecture and
 
 ## Design Principles
 
+Claude hooks resolve the agent PID through the hook launcher shell. The shell can
+exit while Claude is still running, so only a resolved agent PID is used for
+liveness checks.
+
 1. **Unconscious over conscious** — Coordination happens via hooks, not tool calls. Claude doesn't decide to check; it simply perceives.
 2. **Silent when alone** — If you're the only session, Claustrum produces zero output. No noise.
 3. **Fail-open** — If the DB is locked or the script crashes, hooks fail silently (exit 0). A broken coordination layer should never block your work.

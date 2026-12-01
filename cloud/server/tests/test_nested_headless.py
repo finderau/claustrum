@@ -35,6 +35,40 @@ def table(*chain):
     return rows
 
 
+def test_claude_hook_registers_the_agent_pid_past_the_hook_shell(tmp_path, monkeypatch):
+    monkeypatch.setattr(claustrum, "DB_DIR", tmp_path)
+    monkeypatch.setattr(claustrum, "DB_PATH", tmp_path / "state.db")
+    monkeypatch.setattr(claustrum, "_host", lambda: "host")
+    monkeypatch.setattr(claustrum, "_boot_id", lambda: "boot")
+    monkeypatch.setattr(claustrum, "_get_session_label", lambda: "claude-cli")
+    monkeypatch.setattr(claustrum, "_live_tmux_panes", lambda: {"%5"})
+    monkeypatch.setattr(claustrum, "_live_tmux_sessions", lambda: set())
+    monkeypatch.setattr(claustrum, "_pid_alive", lambda pid, *_: pid == 20)
+    monkeypatch.setenv("TMUX_PANE", "%5")
+    monkeypatch.delenv("CLAUSTRUM_DISABLED", raising=False)
+    monkeypatch.setattr(claustrum.os, "getppid", lambda: 10)
+    rows = {"10": f"20 {HOOK_SHELL}", "20": f"30 {INTERACTIVE}"}
+
+    def ps(argv, **_kwargs):
+        output = rows.get(argv[argv.index("-p") + 1], "")
+        return claustrum.subprocess.CompletedProcess(argv, int(not output), output)
+
+    monkeypatch.setattr(claustrum.subprocess, "run", ps)
+    db = claustrum.get_db()
+    try:
+        claustrum._ensure_session(db, "conversation")
+        assert claustrum._reap_dead(db, claustrum.time.time()) == []
+        row = db.execute("SELECT pid, status FROM sessions WHERE uid='conversation'").fetchone()
+        assert tuple(row) == (20, "active")
+
+        rows.clear()
+        claustrum._ensure_session(db, "conversation")
+        row = db.execute("SELECT pid FROM sessions WHERE uid='conversation'").fetchone()
+        assert row["pid"] == 20
+    finally:
+        db.close()
+
+
 def test_claude_p_run_from_a_session_shell_is_nested():
     t = table((10, HOOK_SHELL), (11, "claude -p 'Production publish. Use ONLY gateway tools'"),
               (12, "/bin/zsh -c source snapshot.sh && claude -p ..."), (13, INTERACTIVE), (14, "tmux new-session"))

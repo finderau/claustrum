@@ -3104,6 +3104,31 @@ def _agent_argv(argv):
     return None
 
 
+def _hook_agent_pid():
+    """Resolve the agent running this hook past any short-lived launcher shells."""
+    pid = os.getppid()
+    deadline = time.monotonic() + 0.25
+    while pid > 1:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            result = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "ppid=,args="],
+                                    capture_output=True, text=True, errors="replace", timeout=remaining)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        parts = result.stdout.split(None, 1)
+        if result.returncode or len(parts) != 2 or not parts[0].isdigit():
+            return None
+        argv = _argv(parts[1])
+        if _agent_argv(argv) is not None:
+            return pid
+        if not argv or os.path.basename(argv[0]).lstrip("-") not in SHELLS | WRAPPERS:
+            return None
+        pid = int(parts[0])
+    return None
+
+
 CODEX_VALUE_OPTS = {"-c", "--config", "-i", "--image", "-m", "--model", "-p", "--profile",
                     "-s", "--sandbox", "-a", "--ask-for-approval", "-C", "--cd", "--add-dir",
                     "--local-provider", "--enable", "--disable"}
@@ -3210,18 +3235,7 @@ def _ensure_session(db, uid, cwd=None, inherit_classification=True):
     label = _get_session_label()
     host = _host()
     pane = os.environ.get("TMUX_PANE") or None
-    # The hook runs as a child of the Claude process; its parent pid is the best
-    # available process handle for liveness when there's no tmux pane. But a
-    # detached/orphaned spawn (e.g. cloud-sync/classify-skill fired then the
-    # parent exits) reparents to init, so getppid() returns 1 — a useless handle
-    # that would also make every process descend from "our" pid. Drop pid<=1 so
-    # the COALESCE keeps any real pid instead of clobbering it with launchd's.
-    try:
-        pid = os.getppid()
-        if pid is not None and pid <= 1:
-            pid = None
-    except Exception:
-        pid = None
+    pid = _hook_agent_pid()
     boot = _boot_id()
     # Privacy is read from THIS process's env, which is the session's (the hook
     # runs as a child of Claude). Set directly (not COALESCE) so toggling
@@ -5747,10 +5761,7 @@ def cmd_checkin(args):
         print(f"claustrum checkin: {note}", file=sys.stderr)
     db = get_db()
     now = time.time()
-    # Capture liveness fields from the current environment (the agent runs this
-    # in its own tmux pane). pid is left to the hook path, where the hook's
-    # parent is the Claude process; a CLI invocation's parent is a transient
-    # shell, so recording it would be misleading.
+    # The CLI may be invoked outside an agent, so leave PID registration to the hooks.
     host = _host()
     pane = os.environ.get("TMUX_PANE") or None
     boot = _boot_id()
