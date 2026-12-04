@@ -6705,15 +6705,22 @@ def _deliver(db, from_uid, to_uid, mtype, body, reply_to=None):
     # decides, else the env seed it recorded at registration.
     if to and os.environ.get("CLAUSTRUM_SOCKET_PUSH"):
         row = db.execute(
-            "SELECT msg_socket, clean_seed FROM sessions "
-            "WHERE uid = ? AND status = 'active'",
+            "SELECT msg_socket FROM sessions WHERE uid = ? AND status = 'active'",
             (to,),
         ).fetchone()
-        event = _clean_registry_event(to)
-        clean = event == "clean" if event is not None else bool(row and row["clean_seed"])
-        if row and row["msg_socket"] and not clean:
+        if row and row["msg_socket"] and not _recipient_clean(db, to):
             _socket_push(row["msg_socket"], from_uid, body)
     return msg_id
+
+
+def _recipient_clean(db, uid):
+    """Whether `uid` is a clean room: its registry row decides, else the env
+    seed it recorded at registration."""
+    event = _clean_registry_event(uid)
+    if event is not None:
+        return event == "clean"
+    row = db.execute("SELECT clean_seed FROM sessions WHERE uid = ?", (uid,)).fetchone()
+    return bool(row and row["clean_seed"])
 
 
 def _send_message(db, from_uid, to, to_email, mtype, body):
@@ -6748,7 +6755,7 @@ def _send_message(db, from_uid, to, to_email, mtype, body):
         except AmbiguousTarget as e:
             return f"Could NOT message: {e}."
         local = db.execute(
-            "SELECT 1 FROM sessions WHERE uid = ? AND status = 'active'",
+            f"SELECT 1 FROM sessions WHERE uid = ? AND {LIVE_STATUS}",
             (to_uid,),
         ).fetchone()
         if local:
@@ -6767,6 +6774,7 @@ def _send_message(db, from_uid, to, to_email, mtype, body):
 
 REPLY_MARKER = "claustrum-reply"
 WAIT_POLL_SECONDS = 2
+LIVE_STATUS = "status IN ('active', 'stale')"
 
 
 class AmbiguousTarget(Exception):
@@ -6780,8 +6788,7 @@ def _resolve_target(db, target, fuzzy=False):
     target = (target or "").strip()
     if not target:
         return None
-    live = "status IN ('active', 'stale')"
-    if db.execute(f"SELECT 1 FROM sessions WHERE uid = ? AND {live}", (target,)).fetchone():
+    if db.execute(f"SELECT 1 FROM sessions WHERE uid = ? AND {LIVE_STATUS}", (target,)).fetchone():
         return target
     like = re.sub(r"([\\%_])", r"\\\1", target)
     lookups = [("uid LIKE ? || '%' ESCAPE '\\'", like),
@@ -6790,7 +6797,7 @@ def _resolve_target(db, target, fuzzy=False):
         lookups.append(("label LIKE '%' || ? || '%' ESCAPE '\\' COLLATE NOCASE", like))
     for clause, arg in lookups:
         rows = db.execute(
-            f"SELECT uid, label FROM sessions WHERE {clause} AND {live} "
+            f"SELECT uid, label FROM sessions WHERE {clause} AND {LIVE_STATUS} "
             "ORDER BY last_seen DESC", (arg,)
         ).fetchall()
         if len(rows) == 1:
@@ -6823,10 +6830,17 @@ def _own_uid(args):
 def _rich_session_of(db, uid):
     """The wa rich tmux session hosting `uid`, or None. Only a rich session can
     take a pushed prompt (`wa --send`); a terminal one reads replies on its next
-    prompt or through `wait`."""
-    row = db.execute("SELECT tmux_pane FROM sessions WHERE uid = ?", (uid,)).fetchone()
+    prompt or through `wait`. A pane that another live session has taken over
+    belongs to that session, so a late reply to its predecessor is not pushed
+    into it; it waits unread for the asker's uid instead."""
+    row = db.execute(
+        f"SELECT tmux_pane FROM sessions WHERE uid = ? AND {LIVE_STATUS}", (uid,)
+    ).fetchone()
     pane = row["tmux_pane"] if row else None
-    if not pane:
+    if not pane or db.execute(
+        "SELECT 1 FROM sessions WHERE tmux_pane = ? AND uid != ? AND status = 'active'",
+        (pane, uid),
+    ).fetchone():
         return None
     try:
         out = subprocess.run(
@@ -6893,27 +6907,39 @@ def cmd_reply(args):
                  "use `claustrum send --to <session>` instead")
     if q["to_uid"] != uid:
         sys.exit(f"claustrum: question #{args.re} was not asked of this session")
+    asker = q["from_uid"]
+    name = _session_name(db, asker)
+    # A clean room reads the reply only after reconnect, so it is never pushed.
+    session = None if _recipient_clean(db, asker) else _rich_session_of(db, asker)
+    # The write lock makes the answered check and the insert one step, so two
+    # concurrent replies can't both land.
+    db.execute("BEGIN IMMEDIATE")
     if db.execute("SELECT 1 FROM messages WHERE reply_to = ?", (q["id"],)).fetchone():
+        db.rollback()
         sys.exit(f"claustrum: question #{args.re} is already answered; "
-                 f"follow up with `claustrum send --to {q['from_uid']}`")
-    name = _session_name(db, q["from_uid"])
-    session = _rich_session_of(db, q["from_uid"])
+                 f"follow up with `claustrum send --to {asker}`")
+    next_prompt = f"Replied to {name} (question #{q['id']}); they'll see it on their next prompt."
     if not session:
-        _deliver(db, uid, q["from_uid"], "reply", args.body, reply_to=q["id"])
+        _deliver(db, uid, asker, "reply", args.body, reply_to=q["id"])
         db.commit()
         db.close()
-        print(f"Replied to {name} (question #{q['id']}); they'll see it on their next prompt.")
+        print(next_prompt)
         return
     # Recorded read before the push: a slow push may still land, and showing the
     # answer twice is worse than once late. Unread again only on a definite miss.
-    rid = _insert_message(db, uid, q["from_uid"], "reply", args.body, reply_to=q["id"])
+    rid = _insert_message(db, uid, asker, "reply", args.body, reply_to=q["id"])
     db.execute("UPDATE messages SET read_at = ? WHERE id = ?", (time.time(), rid))
     db.commit()
     text = _format_reply(_session_name(db, uid), uid, q["id"], args.body)
-    if _push_reply(session, text, q["id"]) is False:
+    pushed = _push_reply(session, text, q["id"])
+    if pushed is False:
         db.execute("UPDATE messages SET read_at = NULL WHERE id = ?", (rid,))
         db.commit()
-        print(f"Replied to {name} (question #{q['id']}); they'll see it on their next prompt.")
+        print(next_prompt)
+    elif pushed is None:
+        print(f"Replied to {name} (question #{q['id']}), but the push timed out and "
+              "may not have arrived. If they don't pick it up, follow up with "
+              f"`claustrum send --to {asker}`.")
     else:
         print(f"Replied to {name} (question #{q['id']}); delivered as a new turn.")
     db.close()

@@ -217,7 +217,9 @@ claustrum send --uid <your-id> --to <their-id> --body "don't touch middleware.ts
 # pushed as a new turn (`wa --send`, author tag `claustrum`, which Conductor
 # draws as a green reply bubble), so it never waits. Any other asker runs
 # `claustrum wait` as a BACKGROUND command and is woken when it exits; if it
-# doesn't, the reply still surfaces on its next prompt. --uid defaults to
+# doesn't, the reply still surfaces on its next prompt. A clean-room asker, or
+# one whose pane another session has taken over, is never pushed: the reply
+# waits unread for its uid. A question takes one reply. --uid defaults to
 # $CLAUDE_CODE_SESSION_ID for all three.
 claustrum ask --to api-tests --body "which port does the stub server use?"
 claustrum reply --re 42 --body "3001"

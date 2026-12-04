@@ -26,6 +26,7 @@ def _load_cli():
 
 
 claustrum = _load_cli()
+_real_rich_session_of = claustrum._rich_session_of
 
 
 @pytest.fixture
@@ -221,7 +222,8 @@ def test_a_timed_out_push_is_not_shown_again(pair, monkeypatch):
                         lambda db, uid: "asker" if uid == ASKER else None)
     monkeypatch.setattr(pair, "_push_reply", lambda *a: None)
     qid, _ = _ask(pair, monkeypatch)
-    _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    out = _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    assert "may not have arrived" in out and f"claustrum send --to {ASKER}" in out
     assert "claustrum-reply" not in _prompt(pair, monkeypatch, ASKER)
 
 
@@ -242,3 +244,42 @@ def test_a_broadcast_question_gets_no_reply_command(pair, monkeypatch):
     db.close()
     ctx = _prompt(pair, monkeypatch, ANSWERER)
     assert "who owns X?" in ctx and "claustrum reply" not in ctx
+
+
+def test_a_clean_asker_is_not_pushed_and_reads_the_reply_later(pair, monkeypatch):
+    pushed = []
+    monkeypatch.setattr(pair, "_rich_session_of",
+                        lambda db, uid: "asker" if uid == ASKER else None)
+    monkeypatch.setattr(pair, "_push_reply", lambda *a: pushed.append(a) or True)
+    qid, _ = _ask(pair, monkeypatch)
+    db = pair.get_db()
+    db.execute("UPDATE sessions SET clean_seed = 1 WHERE uid = ?", (ASKER,))
+    db.commit()
+    db.close()
+    out = _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    assert "next prompt" in out and pushed == []
+    db = pair.get_db()
+    assert pair._reply_to(db, ASKER, qid)["body"] == "3001"
+    assert db.execute("SELECT read_at FROM messages WHERE reply_to = ?", (qid,)).fetchone()[0] is None
+    db.close()
+
+
+def test_send_to_a_stale_session_stays_local(pair):
+    db = pair.get_db()
+    db.execute("UPDATE sessions SET status = 'stale' WHERE uid = ?", (ANSWERER,))
+    assert pair._send_message(db, ASKER, "answerer", None, "user", "hi") == \
+        f"Sent to {ANSWERER[:12]} (local)."
+    db.close()
+
+
+@pytest.mark.parametrize("takeover", ["replacement", "superseded"])
+def test_a_reply_is_not_pushed_into_a_pane_another_session_owns(pair, takeover):
+    db = pair.get_db()
+    db.execute("UPDATE sessions SET tmux_pane = '%9' WHERE uid = ?", (ASKER,))
+    if takeover == "replacement":
+        pair._ensure_session(db, "cccccccc-1111-2222-3333-444444444444", "/tmp/x")
+        db.execute("UPDATE sessions SET tmux_pane = '%9' WHERE uid LIKE 'cccccccc%'")
+    else:
+        db.execute("UPDATE sessions SET status = 'superseded' WHERE uid = ?", (ASKER,))
+    assert _real_rich_session_of(db, ASKER) is None
+    db.close()
