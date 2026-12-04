@@ -121,7 +121,7 @@ def test_reply_is_pushed_to_a_rich_asker(pair, monkeypatch):
     assert "don't wait" in out
     out = _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
     assert "new turn" in out
-    assert pushed == [("asker", f"[claustrum-reply #{qid} from answerer]\n3001\n[/claustrum-reply]", qid)]
+    assert pushed == [("asker", f"[claustrum-reply #{qid} from answerer ({ANSWERER})]\n3001\n[/claustrum-reply]", qid)]
     assert "claustrum-reply" not in _prompt(pair, monkeypatch, ASKER)
 
 
@@ -134,7 +134,7 @@ def test_wait_prints_the_reply_and_marks_it_read(pair, monkeypatch):
     qid, _ = _ask(pair, monkeypatch)
     _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
     out = _run(pair, monkeypatch, pair.cmd_wait, uid=ASKER, re=qid, timeout=5)
-    assert out.strip() == f"[claustrum-reply #{qid} from answerer]\n3001\n[/claustrum-reply]"
+    assert out.strip() == f"[claustrum-reply #{qid} from answerer ({ANSWERER})]\n3001\n[/claustrum-reply]"
     assert "claustrum-reply" not in _prompt(pair, monkeypatch, ASKER)
 
 
@@ -163,6 +163,82 @@ def test_send_resolves_a_short_uid_and_a_name(pair, monkeypatch):
 
 def test_ambiguous_target_is_refused(m, monkeypatch):
     _start(m, **{ASKER: "api-tests", ANSWERER: "api-docs", "cccc": "other"})
+    with pytest.raises(SystemExit, match="several sessions"):
+        m.cmd_ask(types.SimpleNamespace(uid="cccc", to="api", body="hi"))
+
+
+def test_send_does_not_match_label_substrings(m):
+    _start(m, **{ASKER: "deploy-api", ANSWERER: "other"})
     db = m.get_db()
-    assert "several sessions" in m._send_message(db, "cccc", "api", None, "info", "hi")
+    assert "(local)" not in m._send_message(db, ANSWERER, "deploy", None, "info", "hi")
     db.close()
+
+
+def test_like_wildcards_and_empty_targets_match_nothing(pair):
+    db = pair.get_db()
+    for target in ("", "%", "a_aa", "ask_r"):
+        assert pair._resolve_target(db, target, fuzzy=True) is None
+    db.close()
+
+
+def test_ask_refuses_a_session_that_has_ended(pair, monkeypatch):
+    db = pair.get_db()
+    db.execute("UPDATE sessions SET status = 'done' WHERE uid = ?", (ANSWERER,))
+    db.commit()
+    db.close()
+    with pytest.raises(SystemExit, match="no live local session"):
+        pair.cmd_ask(types.SimpleNamespace(uid=ASKER, to=ANSWERER, body="hi"))
+
+
+def test_wait_returns_a_reply_the_hook_already_showed(pair, monkeypatch):
+    qid, _ = _ask(pair, monkeypatch)
+    _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    assert "3001" in _prompt(pair, monkeypatch, ASKER)
+    out = _run(pair, monkeypatch, pair.cmd_wait, uid=ASKER, re=qid, timeout=0)
+    assert "3001" in out
+
+
+def test_gc_keeps_a_shown_question_until_it_is_answered(pair, monkeypatch):
+    qid, _ = _ask(pair, monkeypatch)
+    _prompt(pair, monkeypatch, ANSWERER)
+    db = pair.get_db()
+    pair._purge_messages(db, pair.time.time() + 1)
+    db.commit()
+    db.close()
+    out = _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    assert "Replied" in out
+
+
+def test_a_question_is_answered_once(pair, monkeypatch):
+    qid, _ = _ask(pair, monkeypatch)
+    _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    with pytest.raises(SystemExit, match="already answered"):
+        pair.cmd_reply(types.SimpleNamespace(uid=ANSWERER, re=qid, body="again"))
+
+
+def test_a_timed_out_push_is_not_shown_again(pair, monkeypatch):
+    monkeypatch.setattr(pair, "_rich_session_of",
+                        lambda db, uid: "asker" if uid == ASKER else None)
+    monkeypatch.setattr(pair, "_push_reply", lambda *a: None)
+    qid, _ = _ask(pair, monkeypatch)
+    _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    assert "claustrum-reply" not in _prompt(pair, monkeypatch, ASKER)
+
+
+def test_a_failed_push_falls_back_to_the_next_prompt(pair, monkeypatch):
+    monkeypatch.setattr(pair, "_rich_session_of",
+                        lambda db, uid: "asker" if uid == ASKER else None)
+    monkeypatch.setattr(pair, "_push_reply", lambda *a: False)
+    qid, _ = _ask(pair, monkeypatch)
+    out = _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    assert "next prompt" in out
+    assert "3001" in _prompt(pair, monkeypatch, ASKER)
+
+
+def test_a_broadcast_question_gets_no_reply_command(pair, monkeypatch):
+    db = pair.get_db()
+    pair._insert_message(db, ASKER, None, "question", "who owns X?")
+    db.commit()
+    db.close()
+    ctx = _prompt(pair, monkeypatch, ANSWERER)
+    assert "who owns X?" in ctx and "claustrum reply" not in ctx

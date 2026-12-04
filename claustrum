@@ -2508,7 +2508,8 @@ def _insert_message(db, from_uid, to_uid, mtype, body, now=None, reply_to=None):
 
 
 def _purge_messages(db, cutoff):
-    """Delete directed messages read before `cutoff`, broadcasts no recipient
+    """Delete directed messages read before `cutoff` (an unanswered question
+    is kept for CLEANUP_SECONDS so it can still be replied to), broadcasts no recipient
     has pending (after a short grace) or past BROADCAST_TTL_SECONDS, and the
     recipient rows left behind."""
     now = time.time()
@@ -2516,13 +2517,17 @@ def _purge_messages(db, cutoff):
         f"""
         DELETE FROM messages WHERE id IN (
             SELECT m.id FROM messages m
-            WHERE (m.read_at IS NOT NULL AND m.read_at < ?)
+            WHERE (m.read_at IS NOT NULL AND m.read_at < ?
+                   AND NOT (m.type = 'question' AND m.created_at >= ?
+                            AND NOT EXISTS (SELECT 1 FROM messages r
+                                            WHERE r.reply_to = m.id)))
                OR (m.to_uid IS NULL AND m.read_at IS NULL
                    AND (m.created_at < ?
                         OR (m.created_at < ? AND NOT {_BROADCAST_PENDING})))
         )
         """,
-        (cutoff, now - BROADCAST_TTL_SECONDS, now - BROADCAST_READ_GRACE_SECONDS),
+        (cutoff, now - CLEANUP_SECONDS, now - BROADCAST_TTL_SECONDS,
+         now - BROADCAST_READ_GRACE_SECONDS),
     ).rowcount
     db.execute(
         "DELETE FROM message_recipients WHERE message_id NOT IN (SELECT id FROM messages)"
@@ -4936,10 +4941,11 @@ def _message_lines(uid, m):
     named with its full uid so the recipient can answer it."""
     if m["type"] == "reply" and m["reply_to"]:
         who = m["from_label"] or (m["from_uid"] or "system")[:12]
-        return ["  " + line for line in _format_reply(who, m["reply_to"], m["body"]).splitlines()]
+        text = _format_reply(who, m["from_uid"], m["reply_to"], m["body"])
+        return ["  " + line for line in text.splitlines()]
     sender = m["from_uid"]
     who = f"{m['from_label']} ({sender})" if sender and m["from_label"] else sender or "system"
-    if m["type"] == "question":
+    if m["type"] == "question" and m["to_uid"] == uid:
         return [
             f"  \u2022 [question #{m['id']}] {who}: {m['body']}",
             f"    \u21b3 ANSWER IT (tell the user too): claustrum reply --uid {uid} "
@@ -6677,7 +6683,7 @@ def _socket_push(sock_path, from_uid, body):
         return False
 
 
-def _deliver(db, from_uid, to_uid, mtype, body):
+def _deliver(db, from_uid, to_uid, mtype, body, reply_to=None):
     """Single delivery chokepoint for a message to another session. Transport is
     chosen per target, so Claustrum stays agent-agnostic:
 
@@ -6691,9 +6697,9 @@ def _deliver(db, from_uid, to_uid, mtype, body):
 
     A broadcast (to_uid None/'all') takes path 1 only: there's no single socket
     to wake, and the roster surfaces it to everyone on their next turn. Caller
-    commits."""
+    commits. Returns the message id."""
     to = None if to_uid in (None, "all") else to_uid
-    _insert_message(db, from_uid, to, mtype, body)
+    msg_id = _insert_message(db, from_uid, to, mtype, body, reply_to=reply_to)
     # A clean room reads the row only after reconnect, so it is never pushed.
     # This process's env says nothing about the recipient: its registry row
     # decides, else the env seed it recorded at registration.
@@ -6707,6 +6713,7 @@ def _deliver(db, from_uid, to_uid, mtype, body):
         clean = event == "clean" if event is not None else bool(row and row["clean_seed"])
         if row and row["msg_socket"] and not clean:
             _socket_push(row["msg_socket"], from_uid, body)
+    return msg_id
 
 
 def _send_message(db, from_uid, to, to_email, mtype, body):
@@ -6766,16 +6773,22 @@ class AmbiguousTarget(Exception):
     pass
 
 
-def _resolve_target(db, target):
-    """Resolve a session by exact uid, then a unique live uid prefix, exact label,
-    or unique label substring. Returns the uid, or None when nothing live matches.
-    Lets a recipient answer the short id it was shown, or a board name."""
-    if db.execute("SELECT 1 FROM sessions WHERE uid = ?", (target,)).fetchone():
-        return target
+def _resolve_target(db, target, fuzzy=False):
+    """Resolve a live session by exact uid, unique uid prefix or exact label, plus
+    a unique label substring when `fuzzy`. Returns the uid, or None when nothing
+    live matches. Lets a recipient answer the short id it was shown, or a name."""
+    target = (target or "").strip()
+    if not target:
+        return None
     live = "status IN ('active', 'stale')"
-    for clause, arg in (("uid LIKE ? || '%'", target),
-                        ("label = ? COLLATE NOCASE", target),
-                        ("label LIKE '%' || ? || '%' COLLATE NOCASE", target)):
+    if db.execute(f"SELECT 1 FROM sessions WHERE uid = ? AND {live}", (target,)).fetchone():
+        return target
+    like = re.sub(r"([\\%_])", r"\\\1", target)
+    lookups = [("uid LIKE ? || '%' ESCAPE '\\'", like),
+               ("label = ? COLLATE NOCASE", target)]
+    if fuzzy:
+        lookups.append(("label LIKE '%' || ? || '%' ESCAPE '\\' COLLATE NOCASE", like))
+    for clause, arg in lookups:
         rows = db.execute(
             f"SELECT uid, label FROM sessions WHERE {clause} AND {live} "
             "ORDER BY last_seen DESC", (arg,)
@@ -6793,10 +6806,11 @@ def _session_name(db, uid):
     return (row["label"] if row and row["label"] else None) or (uid or "system")[:12]
 
 
-def _format_reply(who, qid, body):
+def _format_reply(who, uid, qid, body):
     """The one rendering of an answered question, shared by the prompt hook,
-    `wait` and the pushed turn, so the asker always reads the same shape."""
-    return f"[{REPLY_MARKER} #{qid} from {who}]\n{body}\n[/{REPLY_MARKER}]"
+    `wait` and the pushed turn, so the asker always reads the same shape. The
+    full uid lets the asker follow up with `send --to`."""
+    return f"[{REPLY_MARKER} #{qid} from {who} ({uid})]\n{body}\n[/{REPLY_MARKER}]"
 
 
 def _own_uid(args):
@@ -6827,13 +6841,16 @@ def _rich_session_of(db, uid):
 
 def _push_reply(session, reply_text, qid):
     """Wake the asker with the reply as a new turn. Conductor reads the
-    `claustrum` author tag to draw it as a reply bubble. True once delivered."""
+    `claustrum` author tag to draw it as a reply bubble. True once delivered,
+    False when it definitely wasn't, None when it timed out and may have been."""
     env = dict(os.environ, WA_SEED_BY="claustrum", WA_SEED_REPLY_TO=str(qid))
     try:
         rc = subprocess.run(
             ["wa", "--send", "--seed", reply_text, session],
             env=env, capture_output=True, text=True, timeout=30,
         ).returncode
+    except subprocess.TimeoutExpired:
+        return None
     except Exception:
         return False
     return rc == 0
@@ -6844,12 +6861,12 @@ def cmd_ask(args):
     uid = _own_uid(args)
     db = get_db()
     try:
-        to_uid = _resolve_target(db, args.to)
+        to_uid = _resolve_target(db, args.to, fuzzy=True)
     except AmbiguousTarget as e:
         sys.exit(f"claustrum: {e}")
     if not to_uid or to_uid == uid:
         sys.exit(f"claustrum: no live local session matches '{args.to}'")
-    qid = _insert_message(db, uid, to_uid, "question", args.body)
+    qid = _deliver(db, uid, to_uid, "question", args.body)
     db.commit()
     name = _session_name(db, to_uid)
     rich = _rich_session_of(db, uid)
@@ -6876,24 +6893,38 @@ def cmd_reply(args):
                  "use `claustrum send --to <session>` instead")
     if q["to_uid"] != uid:
         sys.exit(f"claustrum: question #{args.re} was not asked of this session")
-    rid = _insert_message(db, uid, q["from_uid"], "reply", args.body, reply_to=q["id"])
-    db.commit()
+    if db.execute("SELECT 1 FROM messages WHERE reply_to = ?", (q["id"],)).fetchone():
+        sys.exit(f"claustrum: question #{args.re} is already answered; "
+                 f"follow up with `claustrum send --to {q['from_uid']}`")
     name = _session_name(db, q["from_uid"])
-    text = _format_reply(_session_name(db, uid), q["id"], args.body)
     session = _rich_session_of(db, q["from_uid"])
-    if session and _push_reply(session, text, q["id"]):
-        db.execute("UPDATE messages SET read_at = ? WHERE id = ?", (time.time(), rid))
+    if not session:
+        _deliver(db, uid, q["from_uid"], "reply", args.body, reply_to=q["id"])
         db.commit()
-        print(f"Replied to {name} (question #{q['id']}); delivered as a new turn.")
-    else:
+        db.close()
         print(f"Replied to {name} (question #{q['id']}); they'll see it on their next prompt.")
+        return
+    # Recorded read before the push: a slow push may still land, and showing the
+    # answer twice is worse than once late. Unread again only on a definite miss.
+    rid = _insert_message(db, uid, q["from_uid"], "reply", args.body, reply_to=q["id"])
+    db.execute("UPDATE messages SET read_at = ? WHERE id = ?", (time.time(), rid))
+    db.commit()
+    text = _format_reply(_session_name(db, uid), uid, q["id"], args.body)
+    if _push_reply(session, text, q["id"]) is False:
+        db.execute("UPDATE messages SET read_at = NULL WHERE id = ?", (rid,))
+        db.commit()
+        print(f"Replied to {name} (question #{q['id']}); they'll see it on their next prompt.")
+    else:
+        print(f"Replied to {name} (question #{q['id']}); delivered as a new turn.")
     db.close()
 
 
-def _unread_reply(db, uid, qid):
+def _reply_to(db, uid, qid):
+    """The answer to question `qid`, read or not: the prompt hook may already
+    have shown it while `wait` was running."""
     return db.execute(
         "SELECT id, from_uid, to_uid, body, reply_to FROM messages "
-        "WHERE type = 'reply' AND reply_to = ? AND to_uid = ? AND read_at IS NULL "
+        "WHERE type = 'reply' AND reply_to = ? AND to_uid = ? "
         "ORDER BY id LIMIT 1",
         (qid, uid),
     ).fetchone()
@@ -6907,12 +6938,13 @@ def cmd_wait(args):
     deadline = time.time() + args.timeout
     while True:
         db = get_db()
-        reply = _unread_reply(db, uid, args.re)
+        reply = _reply_to(db, uid, args.re)
         if reply:
-            db.execute("UPDATE messages SET read_at = ? WHERE id = ?",
+            db.execute("UPDATE messages SET read_at = COALESCE(read_at, ?) WHERE id = ?",
                        (time.time(), reply["id"]))
             db.commit()
-            print(_format_reply(_session_name(db, reply["from_uid"]), args.re, reply["body"]))
+            print(_format_reply(_session_name(db, reply["from_uid"]), reply["from_uid"],
+                                args.re, reply["body"]))
             db.close()
             return
         db.close()
