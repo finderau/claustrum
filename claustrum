@@ -1962,6 +1962,8 @@ def _init_schema(db):
     # drift_prompted are vestigial (the reclassify-on-drift mechanism was removed —
     # a session classifies once and is never auto-revisited); the columns are kept
     # so existing DBs don't error and are zeroed on an explicit reclassify.
+    if "reply_to" not in {r["name"] for r in db.execute("PRAGMA table_info(messages)")}:
+        db.execute("ALTER TABLE messages ADD COLUMN reply_to INTEGER")
     existing = {r["name"] for r in db.execute("PRAGMA table_info(sessions)")}
     work_start_columns = {r["name"] for r in db.execute("PRAGMA table_info(work_starts)")}
     for col, decl in (("opening_id", "TEXT"), ("plan_key", "TEXT"), ("repo", "TEXT"),
@@ -2487,13 +2489,13 @@ _NO_UNREAD_BROADCASTS = (
 )
 
 
-def _insert_message(db, from_uid, to_uid, mtype, body, now=None):
-    """Write a message row. A broadcast (to_uid None) also gets a recipient row
-    for each session live now, so each of them reads it once."""
+def _insert_message(db, from_uid, to_uid, mtype, body, now=None, reply_to=None):
+    """Write a message row and return its id. A broadcast (to_uid None) also gets
+    a recipient row for each session live now, so each of them reads it once."""
     cur = db.execute(
-        "INSERT INTO messages (from_uid, to_uid, type, body, created_at) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (from_uid, to_uid, mtype, body, time.time() if now is None else now),
+        "INSERT INTO messages (from_uid, to_uid, type, body, created_at, reply_to) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (from_uid, to_uid, mtype, body, time.time() if now is None else now, reply_to),
     )
     if to_uid is None:
         db.execute(
@@ -2502,10 +2504,12 @@ def _insert_message(db, from_uid, to_uid, mtype, body, now=None):
             f"WHERE s.uid IS NOT ? AND {_BROADCAST_RECIPIENT}",
             (cur.lastrowid, from_uid),
         )
+    return cur.lastrowid
 
 
 def _purge_messages(db, cutoff):
-    """Delete directed messages read before `cutoff`, broadcasts no recipient
+    """Delete directed messages read before `cutoff` (an unanswered question
+    is kept for CLEANUP_SECONDS so it can still be replied to), broadcasts no recipient
     has pending (after a short grace) or past BROADCAST_TTL_SECONDS, and the
     recipient rows left behind."""
     now = time.time()
@@ -2513,13 +2517,17 @@ def _purge_messages(db, cutoff):
         f"""
         DELETE FROM messages WHERE id IN (
             SELECT m.id FROM messages m
-            WHERE (m.read_at IS NOT NULL AND m.read_at < ?)
+            WHERE (m.read_at IS NOT NULL AND m.read_at < ?
+                   AND NOT (m.type = 'question' AND m.created_at >= ?
+                            AND NOT EXISTS (SELECT 1 FROM messages r
+                                            WHERE r.reply_to = m.id)))
                OR (m.to_uid IS NULL AND m.read_at IS NULL
                    AND (m.created_at < ?
                         OR (m.created_at < ? AND NOT {_BROADCAST_PENDING})))
         )
         """,
-        (cutoff, now - BROADCAST_TTL_SECONDS, now - BROADCAST_READ_GRACE_SECONDS),
+        (cutoff, now - CLEANUP_SECONDS, now - BROADCAST_TTL_SECONDS,
+         now - BROADCAST_READ_GRACE_SECONDS),
     ).rowcount
     db.execute(
         "DELETE FROM message_recipients WHERE message_id NOT IN (SELECT id FROM messages)"
@@ -2532,7 +2540,8 @@ def _unread_messages(db, uid):
     BROADCAST_TTL_SECONDS it is a recipient of, that it hasn't read."""
     return db.execute(
         """
-        SELECT m.id, m.to_uid, m.from_uid, m.type, m.body, m.created_at
+        SELECT m.id, m.to_uid, m.from_uid, m.type, m.body, m.created_at, m.reply_to,
+               (SELECT label FROM sessions WHERE uid = m.from_uid) AS from_label
         FROM messages m
         WHERE m.read_at IS NULL
           AND ((m.to_uid = ? AND m.from_uid != ?)
@@ -4927,6 +4936,27 @@ def _duplicate_work_message(previous, now):
     )
 
 
+def _message_lines(uid, m):
+    """Prompt-context lines for one directed or broadcast message. The sender is
+    named with its full uid so the recipient can answer it."""
+    if m["type"] == "reply" and m["reply_to"]:
+        who = m["from_label"] or (m["from_uid"] or "system")[:12]
+        text = _format_reply(who, m["from_uid"], m["reply_to"], m["body"])
+        return ["  " + line for line in text.splitlines()]
+    sender = m["from_uid"]
+    who = f"{m['from_label']} ({sender})" if sender and m["from_label"] else sender or "system"
+    if m["type"] == "question" and m["to_uid"] == uid:
+        return [
+            f"  \u2022 [question #{m['id']}] {who}: {m['body']}",
+            f"    \u21b3 ANSWER IT (tell the user too): claustrum reply --uid {uid} "
+            f"--re {m['id']} --body \"...\"",
+        ]
+    lines = [f"  \u2022 [{m['type']}] {who}: {m['body']}"]
+    if sender and m["to_uid"] is not None:
+        lines.append(f"    \u21b3 reply: claustrum send --uid {uid} --to {sender} --body \"...\"")
+    return lines
+
+
 def _emit_prompt_context(data, output):
     if data.get("hook_event_name") == "BeforeAgent":
         print(json.dumps({
@@ -5306,8 +5336,7 @@ def hook_prompt(_args):
             parts.append("")
             parts.append("Messages:")
             for m in real:
-                sender = m["from_uid"][:12] if m["from_uid"] else "system"
-                parts.append(f"  \u2022 [{m['type']}] {sender}: {m['body']}")
+                parts.extend(_message_lines(uid, m))
         if fc:
             bases = []
             for m in fc:
@@ -6654,7 +6683,7 @@ def _socket_push(sock_path, from_uid, body):
         return False
 
 
-def _deliver(db, from_uid, to_uid, mtype, body):
+def _deliver(db, from_uid, to_uid, mtype, body, reply_to=None):
     """Single delivery chokepoint for a message to another session. Transport is
     chosen per target, so Claustrum stays agent-agnostic:
 
@@ -6668,22 +6697,30 @@ def _deliver(db, from_uid, to_uid, mtype, body):
 
     A broadcast (to_uid None/'all') takes path 1 only: there's no single socket
     to wake, and the roster surfaces it to everyone on their next turn. Caller
-    commits."""
+    commits. Returns the message id."""
     to = None if to_uid in (None, "all") else to_uid
-    _insert_message(db, from_uid, to, mtype, body)
+    msg_id = _insert_message(db, from_uid, to, mtype, body, reply_to=reply_to)
     # A clean room reads the row only after reconnect, so it is never pushed.
     # This process's env says nothing about the recipient: its registry row
     # decides, else the env seed it recorded at registration.
     if to and os.environ.get("CLAUSTRUM_SOCKET_PUSH"):
         row = db.execute(
-            "SELECT msg_socket, clean_seed FROM sessions "
-            "WHERE uid = ? AND status = 'active'",
+            "SELECT msg_socket FROM sessions WHERE uid = ? AND status = 'active'",
             (to,),
         ).fetchone()
-        event = _clean_registry_event(to)
-        clean = event == "clean" if event is not None else bool(row and row["clean_seed"])
-        if row and row["msg_socket"] and not clean:
+        if row and row["msg_socket"] and not _recipient_clean(db, to):
             _socket_push(row["msg_socket"], from_uid, body)
+    return msg_id
+
+
+def _recipient_clean(db, uid):
+    """Whether `uid` is a clean room: its registry row decides, else the env
+    seed it recorded at registration."""
+    event = _clean_registry_event(uid)
+    if event is not None:
+        return event == "clean"
+    row = db.execute("SELECT clean_seed FROM sessions WHERE uid = ?", (uid,)).fetchone()
+    return bool(row and row["clean_seed"])
 
 
 def _send_message(db, from_uid, to, to_email, mtype, body):
@@ -6713,8 +6750,12 @@ def _send_message(db, from_uid, to, to_email, mtype, body):
 
     to_uid = None if to in (None, "all") else to
     if to_uid:
+        try:
+            to_uid = _resolve_target(db, to_uid) or to_uid
+        except AmbiguousTarget as e:
+            return f"Could NOT message: {e}."
         local = db.execute(
-            "SELECT 1 FROM sessions WHERE uid = ? AND status = 'active'",
+            f"SELECT 1 FROM sessions WHERE uid = ? AND {LIVE_STATUS}",
             (to_uid,),
         ).fetchone()
         if local:
@@ -6729,6 +6770,222 @@ def _send_message(db, from_uid, to, to_email, mtype, body):
 
     _deliver(db, from_uid, "all", mtype, body)
     return "Broadcast to all local sessions."
+
+
+REPLY_MARKER = "claustrum-reply"
+WAIT_POLL_SECONDS = 2
+LIVE_STATUS = "status IN ('active', 'stale')"
+
+
+class AmbiguousTarget(Exception):
+    pass
+
+
+def _resolve_target(db, target, fuzzy=False):
+    """Resolve a live session by exact uid, unique uid prefix or exact label, plus
+    a unique label substring when `fuzzy`. Returns the uid, or None when nothing
+    live matches. Lets a recipient answer the short id it was shown, or a name."""
+    target = (target or "").strip()
+    if not target:
+        return None
+    if db.execute(f"SELECT 1 FROM sessions WHERE uid = ? AND {LIVE_STATUS}", (target,)).fetchone():
+        return target
+    like = re.sub(r"([\\%_])", r"\\\1", target)
+    lookups = [("uid LIKE ? || '%' ESCAPE '\\'", like),
+               ("label = ? COLLATE NOCASE", target)]
+    if fuzzy:
+        lookups.append(("label LIKE '%' || ? || '%' ESCAPE '\\' COLLATE NOCASE", like))
+    for clause, arg in lookups:
+        rows = db.execute(
+            f"SELECT uid, label FROM sessions WHERE {clause} AND {LIVE_STATUS} "
+            "ORDER BY last_seen DESC", (arg,)
+        ).fetchall()
+        if len(rows) == 1:
+            return rows[0]["uid"]
+        if len(rows) > 1:
+            names = ", ".join(f"{r['label'] or '?'} ({r['uid'][:12]})" for r in rows[:5])
+            raise AmbiguousTarget(f"'{target}' matches several sessions: {names}")
+    return None
+
+
+def _session_name(db, uid):
+    row = db.execute("SELECT label FROM sessions WHERE uid = ?", (uid,)).fetchone()
+    return (row["label"] if row and row["label"] else None) or (uid or "system")[:12]
+
+
+def _format_reply(who, uid, qid, body):
+    """The one rendering of an answered question, shared by the prompt hook,
+    `wait` and the pushed turn, so the asker always reads the same shape. The
+    full uid lets the asker follow up with `send --to`."""
+    return f"[{REPLY_MARKER} #{qid} from {who} ({uid})]\n{body}\n[/{REPLY_MARKER}]"
+
+
+def _own_uid(args):
+    uid = getattr(args, "uid", None) or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not uid:
+        sys.exit("claustrum: --uid is required outside a Claude Code session")
+    return uid
+
+
+def _rich_session_of(db, uid):
+    """The wa rich tmux session hosting `uid`, or None. Only a rich session can
+    take a pushed prompt (`wa --send`); a terminal one reads replies on its next
+    prompt or through `wait`. A pane that another live session has taken over
+    belongs to that session, so a late reply to its predecessor is not pushed
+    into it; it waits unread for the asker's uid instead."""
+    row = db.execute(
+        f"SELECT tmux_pane FROM sessions WHERE uid = ? AND {LIVE_STATUS}", (uid,)
+    ).fetchone()
+    pane = row["tmux_pane"] if row else None
+    if not pane or db.execute(
+        "SELECT 1 FROM sessions WHERE tmux_pane = ? AND uid != ? AND status = 'active'",
+        (pane, uid),
+    ).fetchone():
+        return None
+    try:
+        out = subprocess.run(
+            ["tmux", "display-message", "-t", pane, "-p", "#{session_name}\t#{@wa-rich}"],
+            capture_output=True, text=True, timeout=2,
+        ).stdout.strip()
+    except Exception:
+        return None
+    name, _, rich = out.partition("\t")
+    return name if name and rich else None
+
+
+def _push_reply(session, reply_text, qid):
+    """Wake the asker with the reply as a new turn. Conductor reads the
+    `claustrum` author tag to draw it as a reply bubble. True once delivered,
+    False when it definitely wasn't, None when it timed out and may have been."""
+    env = dict(os.environ, WA_SEED_BY="claustrum", WA_SEED_REPLY_TO=str(qid))
+    try:
+        rc = subprocess.run(
+            ["wa", "--send", "--seed", reply_text, session],
+            env=env, capture_output=True, text=True, timeout=30,
+        ).returncode
+    except subprocess.TimeoutExpired:
+        return None
+    except Exception:
+        return False
+    return rc == 0
+
+
+def cmd_ask(args):
+    """Ask a local session a question it is told to answer with `reply`."""
+    uid = _own_uid(args)
+    db = get_db()
+    try:
+        to_uid = _resolve_target(db, args.to, fuzzy=True)
+    except AmbiguousTarget as e:
+        sys.exit(f"claustrum: {e}")
+    if not to_uid or to_uid == uid:
+        sys.exit(f"claustrum: no live local session matches '{args.to}'")
+    qid = _deliver(db, uid, to_uid, "question", args.body)
+    db.commit()
+    name = _session_name(db, to_uid)
+    rich = _rich_session_of(db, uid)
+    db.close()
+    print(f"Asked {name} (question #{qid}).")
+    if rich:
+        print("The answer arrives as a new turn in this session; carry on, don't wait.")
+    else:
+        print("Wait for it in the BACKGROUND so this turn isn't blocked: "
+              f"claustrum wait --uid {uid} --re {qid}")
+
+
+def cmd_reply(args):
+    """Answer question `--re` to the session that asked it, waking that session
+    when it is a rich session, else leaving it for its next prompt."""
+    uid = _own_uid(args)
+    db = get_db()
+    q = db.execute(
+        "SELECT id, from_uid, to_uid FROM messages WHERE id = ? AND type = 'question'",
+        (args.re,),
+    ).fetchone()
+    if not q:
+        sys.exit(f"claustrum: question #{args.re} not found (expired?); "
+                 "use `claustrum send --to <session>` instead")
+    if q["to_uid"] != uid:
+        sys.exit(f"claustrum: question #{args.re} was not asked of this session")
+    asker = q["from_uid"]
+    name = _session_name(db, asker)
+    # A clean room reads the reply only after reconnect, so it is never pushed.
+    session = None if _recipient_clean(db, asker) else _rich_session_of(db, asker)
+    # The write lock makes the answered check and the insert one step, so two
+    # concurrent replies can't both land.
+    db.execute("BEGIN IMMEDIATE")
+    if not db.execute("SELECT 1 FROM messages WHERE id = ? AND type = 'question'",
+                      (q["id"],)).fetchone():
+        db.rollback()
+        sys.exit(f"claustrum: question #{args.re} not found (expired?); "
+                 "use `claustrum send --to <session>` instead")
+    if db.execute("SELECT 1 FROM messages WHERE reply_to = ?", (q["id"],)).fetchone():
+        db.rollback()
+        sys.exit(f"claustrum: question #{args.re} is already answered; "
+                 f"follow up with `claustrum send --to {asker}`")
+    next_prompt = f"Replied to {name} (question #{q['id']}); they'll see it on their next prompt."
+    # Answered means read, so cleanup expires the question with its answer.
+    db.execute("UPDATE messages SET read_at = COALESCE(read_at, ?) WHERE id = ?",
+               (time.time(), q["id"]))
+    if not session:
+        _deliver(db, uid, asker, "reply", args.body, reply_to=q["id"])
+        db.commit()
+        db.close()
+        print(next_prompt)
+        return
+    # Recorded read before the push: a slow push may still land, and showing the
+    # answer twice is worse than once late. Unread again only on a definite miss.
+    rid = _insert_message(db, uid, asker, "reply", args.body, reply_to=q["id"])
+    db.execute("UPDATE messages SET read_at = ? WHERE id = ?", (time.time(), rid))
+    db.commit()
+    text = _format_reply(_session_name(db, uid), uid, q["id"], args.body)
+    pushed = _push_reply(session, text, q["id"])
+    if pushed is False:
+        db.execute("UPDATE messages SET read_at = NULL WHERE id = ?", (rid,))
+        db.commit()
+        print(next_prompt)
+    elif pushed is None:
+        print(f"Replied to {name} (question #{q['id']}), but the push timed out and "
+              "may not have arrived. If they don't pick it up, follow up with "
+              f"`claustrum send --to {asker}`.")
+    else:
+        print(f"Replied to {name} (question #{q['id']}); delivered as a new turn.")
+    db.close()
+
+
+def _reply_to(db, uid, qid):
+    """The answer to question `qid`, read or not: the prompt hook may already
+    have shown it while `wait` was running."""
+    return db.execute(
+        "SELECT id, from_uid, to_uid, body, reply_to FROM messages "
+        "WHERE type = 'reply' AND reply_to = ? AND to_uid = ? "
+        "ORDER BY id LIMIT 1",
+        (qid, uid),
+    ).fetchone()
+
+
+def cmd_wait(args):
+    """Block until question `--re` is answered, print the reply and mark it read
+    so the prompt hook doesn't repeat it. Meant to run as a background command:
+    the asker keeps working and is woken when this exits."""
+    uid = _own_uid(args)
+    deadline = time.time() + args.timeout
+    while True:
+        db = get_db()
+        reply = _reply_to(db, uid, args.re)
+        if reply:
+            db.execute("UPDATE messages SET read_at = COALESCE(read_at, ?) WHERE id = ?",
+                       (time.time(), reply["id"]))
+            db.commit()
+            print(_format_reply(_session_name(db, reply["from_uid"]), reply["from_uid"],
+                                args.re, reply["body"]))
+            db.close()
+            return
+        db.close()
+        if time.time() >= deadline:
+            sys.exit(f"No reply to question #{args.re} after {args.timeout}s; "
+                     "it will surface on your next prompt if it arrives.")
+        time.sleep(WAIT_POLL_SECONDS)
 
 
 def cmd_send(args):
@@ -7572,13 +7829,27 @@ def main():
     # -- send --
     p = sub.add_parser("send", help="Send a message")
     p.add_argument("--uid", required=True, help="Your session UID")
-    p.add_argument("--to", default="all", help="Target UID or 'all'")
+    p.add_argument("--to", default="all", help="Target uid, uid prefix, session name, or 'all'")
     p.add_argument(
         "--to-email", dest="to_email",
         help="Target person's email — cross-person message via the cloud",
     )
     p.add_argument("--type", default="info")
     p.add_argument("--body", required=True)
+
+    # -- ask / reply / wait --
+    p = sub.add_parser("ask", help="Ask another session a question it must answer")
+    p.add_argument("--uid", help="Your session UID (default: $CLAUDE_CODE_SESSION_ID)")
+    p.add_argument("--to", required=True, help="Target uid, uid prefix, or session name")
+    p.add_argument("--body", required=True)
+    p = sub.add_parser("reply", help="Answer a question another session asked")
+    p.add_argument("--uid", help="Your session UID (default: $CLAUDE_CODE_SESSION_ID)")
+    p.add_argument("--re", type=int, required=True, help="Question id")
+    p.add_argument("--body", required=True)
+    p = sub.add_parser("wait", help="Block until a question is answered (run in the background)")
+    p.add_argument("--uid", help="Your session UID (default: $CLAUDE_CODE_SESSION_ID)")
+    p.add_argument("--re", type=int, required=True, help="Question id")
+    p.add_argument("--timeout", type=int, default=1800, help="Seconds (default 1800)")
 
     # -- claim --
     p = sub.add_parser("claim", help="Claim a file")
@@ -7652,7 +7923,7 @@ def main():
         "notify",
         help="Push an event into a session from an external system (CI, cron, webhook)",
     )
-    p.add_argument("--to", default="all", help="Target UID or 'all'")
+    p.add_argument("--to", default="all", help="Target uid, uid prefix, session name, or 'all'")
     p.add_argument(
         "--to-email", dest="to_email",
         help="Target person's email — cross-person event via the cloud",
@@ -7738,6 +8009,12 @@ def main():
         cmd_propose_domain(args)
     elif args.command == "send":
         cmd_send(args)
+    elif args.command == "ask":
+        cmd_ask(args)
+    elif args.command == "reply":
+        cmd_reply(args)
+    elif args.command == "wait":
+        cmd_wait(args)
     elif args.command == "notify":
         cmd_notify(args)
     elif args.command == "claim":
