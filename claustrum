@@ -6919,6 +6919,9 @@ def cmd_reply(args):
         sys.exit(f"claustrum: question #{args.re} is already answered; "
                  f"follow up with `claustrum send --to {asker}`")
     next_prompt = f"Replied to {name} (question #{q['id']}); they'll see it on their next prompt."
+    # Answered means read, so cleanup expires the question with its answer.
+    db.execute("UPDATE messages SET read_at = COALESCE(read_at, ?) WHERE id = ?",
+               (time.time(), q["id"]))
     if not session:
         _deliver(db, uid, asker, "reply", args.body, reply_to=q["id"])
         db.commit()

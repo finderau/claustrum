@@ -283,3 +283,11 @@ def test_a_reply_is_not_pushed_into_a_pane_another_session_owns(pair, takeover):
         db.execute("UPDATE sessions SET status = 'superseded' WHERE uid = ?", (ASKER,))
     assert _real_rich_session_of(db, ASKER) is None
     db.close()
+
+
+def test_answering_marks_the_question_read(pair, monkeypatch):
+    qid, _ = _ask(pair, monkeypatch)
+    _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    db = pair.get_db()
+    assert db.execute("SELECT read_at FROM messages WHERE id = ?", (qid,)).fetchone()[0]
+    db.close()
