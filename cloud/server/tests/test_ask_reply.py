@@ -291,3 +291,21 @@ def test_answering_marks_the_question_read(pair, monkeypatch):
     db = pair.get_db()
     assert db.execute("SELECT read_at FROM messages WHERE id = ?", (qid,)).fetchone()[0]
     db.close()
+
+
+def test_a_question_purged_before_the_lock_is_not_answered(pair, monkeypatch):
+    qid, _ = _ask(pair, monkeypatch)
+
+    def purge_then_none(db, uid):
+        other = pair.get_db()
+        other.execute("DELETE FROM messages WHERE id = ?", (qid,))
+        other.commit()
+        other.close()
+        return None
+
+    monkeypatch.setattr(pair, "_rich_session_of", purge_then_none)
+    with pytest.raises(SystemExit, match="not found"):
+        pair.cmd_reply(types.SimpleNamespace(uid=ANSWERER, re=qid, body="3001"))
+    db = pair.get_db()
+    assert not db.execute("SELECT 1 FROM messages WHERE reply_to = ?", (qid,)).fetchone()
+    db.close()

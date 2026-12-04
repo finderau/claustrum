@@ -6914,6 +6914,11 @@ def cmd_reply(args):
     # The write lock makes the answered check and the insert one step, so two
     # concurrent replies can't both land.
     db.execute("BEGIN IMMEDIATE")
+    if not db.execute("SELECT 1 FROM messages WHERE id = ? AND type = 'question'",
+                      (q["id"],)).fetchone():
+        db.rollback()
+        sys.exit(f"claustrum: question #{args.re} not found (expired?); "
+                 "use `claustrum send --to <session>` instead")
     if db.execute("SELECT 1 FROM messages WHERE reply_to = ?", (q["id"],)).fetchone():
         db.rollback()
         sys.exit(f"claustrum: question #{args.re} is already answered; "
