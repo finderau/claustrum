@@ -1,0 +1,168 @@
+"""`claustrum ask` / `reply` / `wait`: a question is answered back to the session
+that asked it, pushed as a new turn when the asker is a wa rich session.
+
+Local sqlite in a tmp dir; tmux and `wa --send` are stubbed.
+"""
+import importlib.machinery
+import importlib.util
+import io
+import json
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+_CLI_PATH = Path(__file__).resolve().parents[3] / "claustrum"
+
+
+def _load_cli():
+    loader = importlib.machinery.SourceFileLoader("claustrum_cli_ask", str(_CLI_PATH))
+    spec = importlib.util.spec_from_loader("claustrum_cli_ask", loader)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["claustrum_cli_ask"] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+claustrum = _load_cli()
+
+
+@pytest.fixture
+def m(tmp_path, monkeypatch):
+    monkeypatch.setattr(claustrum, "DB_DIR", tmp_path)
+    monkeypatch.setattr(claustrum, "DB_PATH", tmp_path / "state.db")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    for k in ("CLAUSTRUM_NO_INJECT", "WA_CLEAN_SESSION", "CLAUSTRUM_SOCKET_PUSH",
+              "TMUX_PANE", "CLAUDE_CODE_SESSION_ID"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("CLAUSTRUM_DUPLICATE_WORK", "0")
+    monkeypatch.setattr(claustrum, "_should_cloud_send", lambda *a, **k: False)
+    monkeypatch.setattr(claustrum, "_nested_headless", lambda *a, **k: False)
+    monkeypatch.setattr(claustrum, "_close_intents_on_merge", lambda *a, **k: None)
+    monkeypatch.setattr(claustrum, "_reap_dead", lambda db, now: [])
+    monkeypatch.setattr(claustrum, "_get_session_label", lambda: "ask-test")
+    monkeypatch.setattr(claustrum, "_self_rename_if_generic", lambda *a, **k: None)
+    monkeypatch.setattr(claustrum, "_spawn_cloud_sync", lambda u, c: None)
+    monkeypatch.setattr(claustrum, "_cloud_cache_path",
+                        lambda u: tmp_path / "cloud-cache" / f"{u}.json")
+    monkeypatch.setattr(claustrum, "_inbox_path",
+                        lambda u: tmp_path / "inbox" / f"{u}.json")
+    monkeypatch.setattr(claustrum, "_rich_session_of", lambda db, uid: None)
+    monkeypatch.setattr(claustrum.time, "sleep", lambda s: None)
+    return claustrum
+
+
+ASKER = "aaaaaaaa-1111-2222-3333-444444444444"
+ANSWERER = "bbbbbbbb-1111-2222-3333-444444444444"
+
+
+def _start(m, **labels):
+    db = m.get_db()
+    for uid, label in labels.items():
+        m._ensure_session(db, uid, "/tmp/x")
+        db.execute("UPDATE sessions SET label = ? WHERE uid = ?", (label, uid))
+    db.commit()
+    db.close()
+
+
+def _run(m, monkeypatch, fn, **kw):
+    buf = io.StringIO()
+    monkeypatch.setattr("sys.stdout", buf)
+    fn(types.SimpleNamespace(**kw))
+    return buf.getvalue()
+
+
+def _prompt(m, monkeypatch, uid):
+    payload = {"session_id": uid, "cwd": "/tmp/x", "prompt": "carry on",
+               "transcript_path": None}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    buf = io.StringIO()
+    monkeypatch.setattr("sys.stdout", buf)
+    m.hook_prompt(None)
+    return buf.getvalue()
+
+
+def _ask(m, monkeypatch, to="answerer", body="which port?"):
+    out = _run(m, monkeypatch, m.cmd_ask, uid=ASKER, to=to, body=body)
+    return int(out.split("question #")[1].split(")")[0]), out
+
+
+@pytest.fixture
+def pair(m):
+    _start(m, **{ASKER: "asker", ANSWERER: "answerer"})
+    return m
+
+
+def test_question_names_full_sender_and_reply_command(pair, monkeypatch):
+    qid, _ = _ask(pair, monkeypatch)
+    ctx = _prompt(pair, monkeypatch, ANSWERER)
+    assert f"[question #{qid}] asker ({ASKER}): which port?" in ctx
+    assert f"claustrum reply --uid {ANSWERER} --re {qid}" in ctx
+
+
+def test_reply_reaches_the_asker_once(pair, monkeypatch):
+    qid, _ = _ask(pair, monkeypatch)
+    _prompt(pair, monkeypatch, ANSWERER)
+    out = _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    assert "next prompt" in out
+    ctx = _prompt(pair, monkeypatch, ASKER)
+    assert f"[claustrum-reply #{qid} from " in ctx and "  3001" in ctx
+    assert "claustrum-reply" not in _prompt(pair, monkeypatch, ASKER)
+
+
+def test_reply_is_pushed_to_a_rich_asker(pair, monkeypatch):
+    pushed = []
+    monkeypatch.setattr(pair, "_rich_session_of",
+                        lambda db, uid: "asker" if uid == ASKER else None)
+    monkeypatch.setattr(pair, "_push_reply",
+                        lambda session, text, qid: pushed.append((session, text, qid)) or True)
+    qid, out = _ask(pair, monkeypatch)
+    assert "don't wait" in out
+    out = _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    assert "new turn" in out
+    assert pushed == [("asker", f"[claustrum-reply #{qid} from answerer]\n3001\n[/claustrum-reply]", qid)]
+    assert "claustrum-reply" not in _prompt(pair, monkeypatch, ASKER)
+
+
+def test_terminal_asker_is_told_to_wait_in_background(pair, monkeypatch):
+    _, out = _ask(pair, monkeypatch)
+    assert f"claustrum wait --uid {ASKER} --re" in out
+
+
+def test_wait_prints_the_reply_and_marks_it_read(pair, monkeypatch):
+    qid, _ = _ask(pair, monkeypatch)
+    _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    out = _run(pair, monkeypatch, pair.cmd_wait, uid=ASKER, re=qid, timeout=5)
+    assert out.strip() == f"[claustrum-reply #{qid} from answerer]\n3001\n[/claustrum-reply]"
+    assert "claustrum-reply" not in _prompt(pair, monkeypatch, ASKER)
+
+
+def test_wait_times_out_without_a_reply(pair, monkeypatch):
+    qid, _ = _ask(pair, monkeypatch)
+    with pytest.raises(SystemExit, match="No reply"):
+        pair.cmd_wait(types.SimpleNamespace(uid=ASKER, re=qid, timeout=0))
+
+
+def test_only_the_asked_session_can_reply(pair, monkeypatch):
+    qid, _ = _ask(pair, monkeypatch)
+    with pytest.raises(SystemExit, match="not asked of this session"):
+        pair.cmd_reply(types.SimpleNamespace(uid=ASKER, re=qid, body="me"))
+
+
+def test_send_resolves_a_short_uid_and_a_name(pair, monkeypatch):
+    for target in (ASKER[:12], "asker"):
+        db = pair.get_db()
+        assert "(local)" in pair._send_message(db, ANSWERER, target, None, "info", "hi")
+        db.commit()
+        db.close()
+    ctx = _prompt(pair, monkeypatch, ASKER)
+    assert ctx.count(f"answerer ({ANSWERER}): hi") == 2
+    assert f"claustrum send --uid {ASKER} --to {ANSWERER}" in ctx
+
+
+def test_ambiguous_target_is_refused(m, monkeypatch):
+    _start(m, **{ASKER: "api-tests", ANSWERER: "api-docs", "cccc": "other"})
+    db = m.get_db()
+    assert "several sessions" in m._send_message(db, "cccc", "api", None, "info", "hi")
+    db.close()

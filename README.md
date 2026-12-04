@@ -208,8 +208,20 @@ claustrum propose-topic <session-id> "gateway-deploy" "Deploying MCP gateway cha
 # Propose a new domain — same immediate-with-similarity-guard behaviour.
 claustrum propose-domain <session-id> "growth" "Growth & acquisition work"
 
-# Send a message to another session
+# Send a message to another session. --to takes a full uid, a unique uid
+# prefix, or a session name. The recipient sees your full uid and a reply hint.
 claustrum send --uid <your-id> --to <their-id> --body "don't touch middleware.ts"
+
+# Ask a local session a question and get the answer back. The recipient is told
+# to answer with `claustrum reply --re <id>`. A wa rich asker gets the answer
+# pushed as a new turn (`wa --send`, author tag `claustrum`, which Conductor
+# draws as a green reply bubble), so it never waits. Any other asker runs
+# `claustrum wait` as a BACKGROUND command and is woken when it exits; if it
+# doesn't, the reply still surfaces on its next prompt. --uid defaults to
+# $CLAUDE_CODE_SESSION_ID for all three.
+claustrum ask --to api-tests --body "which port does the stub server use?"
+claustrum reply --re 42 --body "3001"
+claustrum wait --re 42 --timeout 1800
 
 # Message another PERSON (cross-machine, via the cloud). Delivered to one of
 # their live sessions (whichever drains it first); they get a copy-paste reply
