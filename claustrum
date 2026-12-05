@@ -7710,9 +7710,10 @@ def cmd_install(_args):
                     }
                 ],
             },
-            # Bash only matters to the overlap gate when it creates a branch or
-            # worktree. A shell prefilter keeps every other Bash call from
-            # paying Python startup; the gate re-checks the command precisely.
+            # Bash only matters when it creates a branch or worktree (the overlap
+            # gate) or runs `claustrum reply` (the hook starts the reply push,
+            # outside the agent's sandbox). A shell prefilter keeps every other
+            # Bash call from paying Python startup; the hook re-checks precisely.
             {
                 "matcher": "Bash",
                 "hooks": [
@@ -7720,7 +7721,8 @@ def cmd_install(_args):
                         "type": "command",
                         "command": (
                             'd=$(cat); case "$d" in '
-                            "*git*checkout*-[bB]*|*git*switch*-[cC]*|*git*worktree*add*) "
+                            "*git*checkout*-[bB]*|*git*switch*-[cC]*|*git*worktree*add*"
+                            "|*claustrum*reply*) "
                             f"printf '%s' \"$d\" | {shlex.quote(script_path)} hook pre-tool;; "
                             "esac"
                         ),
