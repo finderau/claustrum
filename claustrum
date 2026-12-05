@@ -7006,19 +7006,20 @@ def _drain_pushes(db, from_uid, final=False):
                 outcomes[r["id"]] = "deferred"
                 continue
             session = None
-        # Claimed atomically so a concurrent drain can't push it too. Recorded read
-        # before the push: a slow push may still land, and showing the answer
-        # twice is worse than once late. Unread again on a definite miss.
+        # Claimed atomically so a concurrent drain can't push or wake it too.
+        # Recorded read before a rich push: a slow push may still land, and
+        # showing the answer twice is worse than once late. Unread again on a
+        # definite miss. A socket wake leaves it unread for the next prompt.
         claimed = db.execute(
-            "UPDATE messages SET push_pending = 0, read_at = ? "
+            "UPDATE messages SET push_pending = 0, read_at = COALESCE(?, read_at) "
             "WHERE id = ? AND push_pending = 1 AND read_at IS NULL",
-            (time.time(), r["id"]),
-        ).rowcount if session else 0
+            (time.time() if session else None, r["id"]),
+        ).rowcount
         db.execute("UPDATE messages SET push_pending = 0 WHERE id = ?", (r["id"],))
         db.commit()
-        if not claimed:
+        if not (claimed and session):
             # Shown on a prompt already, or no rich session to push into.
-            if not session:
+            if claimed:
                 _socket_wake(db, from_uid, r["to_uid"], r["body"])
             outcomes[r["id"]] = "next-prompt"
             continue
@@ -7048,7 +7049,7 @@ def _has_pending_push(db, uid):
 
 
 PUSH_WATCH_SECONDS = 120
-REPLY_COMMAND = re.compile(r"\bclaustrum\s+reply\b")
+REPLY_COMMAND = re.compile(r"""\bclaustrum['"]?\s+reply\b""")
 
 
 def _spawn_push_watch(uid, wait=PUSH_WATCH_SECONDS, expect=1):

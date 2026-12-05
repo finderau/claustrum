@@ -410,12 +410,13 @@ def test_the_bash_hook_starts_a_watcher_for_claustrum_reply(m, monkeypatch):
     monkeypatch.setattr(m, "_spawn_push_watch", lambda uid, expect: spawned.append((uid, expect)))
     monkeypatch.setattr(m, "_overlap_gate", lambda data: None)
     for command in ('claustrum reply --re 4 --body "x"', "ls -la", "echo claustrum replying",
-                    'claustrum reply --re 1 --body a; sleep 3; claustrum reply --re 2 --body b'):
+                    'claustrum reply --re 1 --body a; sleep 3; claustrum reply --re 2 --body b',
+                    '"./claustrum" reply --re 5 --body x'):
         payload = {"session_id": ANSWERER, "tool_name": "Bash",
                    "tool_input": {"command": command}}
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
         m.hook_pre_tool(None)
-    assert spawned == [(ANSWERER, 1), (ANSWERER, 2)]
+    assert spawned == [(ANSWERER, 1), (ANSWERER, 2), (ANSWERER, 1)]
 
 
 def test_the_prompt_hook_restarts_a_lost_push(pair, monkeypatch):
@@ -591,3 +592,37 @@ def test_moving_to_a_non_rich_pane_clears_the_rich_flag(m, monkeypatch):
     db = m.get_db()
     assert db.execute("SELECT rich FROM sessions WHERE uid = ?", (ASKER,)).fetchone()["rich"] is None
     db.close()
+
+
+def test_only_one_drain_sends_the_socket_wake(pair, monkeypatch):
+    socket_pushes = []
+    monkeypatch.setenv("CLAUSTRUM_SOCKET_PUSH", "1")
+    monkeypatch.setattr(pair, "_socket_push", lambda *a: socket_pushes.append(a) or True)
+    monkeypatch.setattr(pair, "_rich_session_of", lambda db, uid: pair.UNREACHABLE)
+    db = pair.get_db()
+    db.execute("UPDATE sessions SET msg_socket = 'uds:/x' WHERE uid = ?", (ASKER,))
+    db.commit()
+    db.close()
+    qid, _ = _ask(pair, monkeypatch)
+    _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    socket_pushes.clear()
+    monkeypatch.setattr(pair, "_rich_session_of", lambda db, uid: None)
+    recipient_clean = pair._recipient_clean
+    raced = []
+
+    def second_drain_between_select_and_claim(db, uid):
+        # Both drains have read the reply as pending before either clears it.
+        if not raced:
+            raced.append(1)
+            other = pair.get_db()
+            pair._drain_pushes(other, ANSWERER, final=True)
+            other.close()
+        return recipient_clean(db, uid)
+
+    monkeypatch.setattr(pair, "_recipient_clean", second_drain_between_select_and_claim)
+    db = pair.get_db()
+    pair._drain_pushes(db, ANSWERER, final=True)
+    db.close()
+    assert len(socket_pushes) == 1
+    row = _reply_row(pair, qid)
+    assert row["push_pending"] == 0 and row["read_at"] is None
