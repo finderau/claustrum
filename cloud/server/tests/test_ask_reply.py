@@ -118,6 +118,7 @@ def test_reply_is_pushed_to_a_rich_asker(pair, monkeypatch):
                         lambda db, uid: "asker" if uid == ASKER else None)
     monkeypatch.setattr(pair, "_push_reply",
                         lambda session, text, qid: pushed.append((session, text, qid)) or True)
+    _set_rich(pair, ASKER, 1)
     qid, out = _ask(pair, monkeypatch)
     assert "don't wait" in out
     out = _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
@@ -296,16 +297,202 @@ def test_answering_marks_the_question_read(pair, monkeypatch):
 def test_a_question_purged_before_the_lock_is_not_answered(pair, monkeypatch):
     qid, _ = _ask(pair, monkeypatch)
 
-    def purge_then_none(db, uid):
+    def purge_then_name(db, uid):
         other = pair.get_db()
         other.execute("DELETE FROM messages WHERE id = ?", (qid,))
         other.commit()
         other.close()
-        return None
+        return "asker"
 
-    monkeypatch.setattr(pair, "_rich_session_of", purge_then_none)
+    monkeypatch.setattr(pair, "_session_name", purge_then_name)
     with pytest.raises(SystemExit, match="not found"):
         pair.cmd_reply(types.SimpleNamespace(uid=ANSWERER, re=qid, body="3001"))
     db = pair.get_db()
     assert not db.execute("SELECT 1 FROM messages WHERE reply_to = ?", (qid,)).fetchone()
     db.close()
+
+
+def _set_rich(m, uid, rich):
+    db = m.get_db()
+    db.execute("UPDATE sessions SET rich = ? WHERE uid = ?", (rich, uid))
+    db.commit()
+    db.close()
+
+
+def _reply_row(m, qid):
+    db = m.get_db()
+    row = db.execute("SELECT push_pending, read_at FROM messages WHERE reply_to = ?",
+                     (qid,)).fetchone()
+    db.close()
+    return row
+
+
+def test_a_sandboxed_reply_is_left_for_the_hook_side_push(pair, monkeypatch):
+    pushed = []
+    monkeypatch.setattr(pair, "_rich_session_of", lambda db, uid: pair.UNREACHABLE)
+    monkeypatch.setattr(pair, "_push_reply", lambda *a: pushed.append(a) or True)
+    qid, _ = _ask(pair, monkeypatch)
+    out = _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    assert "new turn shortly" in out
+    assert pushed == []
+    row = _reply_row(pair, qid)
+    assert row["push_pending"] == 1 and row["read_at"] is None
+
+    # The hook-spawned watcher runs outside the sandbox, where tmux answers.
+    monkeypatch.setattr(pair, "_rich_session_of", lambda db, uid: "asker")
+    pair.cmd_push_pending(types.SimpleNamespace(uid=ANSWERER, wait=0, after=0))
+    assert [a[0] for a in pushed] == ["asker"]
+    row = _reply_row(pair, qid)
+    assert row["push_pending"] == 0 and row["read_at"] is not None
+    pair.cmd_push_pending(types.SimpleNamespace(uid=ANSWERER, wait=0, after=0))
+    assert len(pushed) == 1
+    assert "claustrum-reply" not in _prompt(pair, monkeypatch, ASKER)
+
+
+def test_a_pending_push_already_shown_on_a_prompt_is_not_pushed(pair, monkeypatch):
+    pushed = []
+    monkeypatch.setattr(pair, "_rich_session_of", lambda db, uid: pair.UNREACHABLE)
+    monkeypatch.setattr(pair, "_push_reply", lambda *a: pushed.append(a) or True)
+    qid, _ = _ask(pair, monkeypatch)
+    _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    monkeypatch.setattr(pair, "_spawn_push_watch", lambda uid: None)
+    assert "3001" in _prompt(pair, monkeypatch, ASKER)
+    monkeypatch.setattr(pair, "_rich_session_of", lambda db, uid: "asker")
+    pair.cmd_push_pending(types.SimpleNamespace(uid=ANSWERER, wait=0, after=0))
+    assert pushed == [] and _reply_row(pair, qid)["push_pending"] == 0
+
+
+def test_ask_reads_the_rich_flag_the_hook_recorded(pair, monkeypatch):
+    monkeypatch.setattr(pair, "_pane_rich_name", lambda pane: (_ for _ in ()).throw(AssertionError))
+    _set_rich(pair, ASKER, 1)
+    assert "don't wait" in _ask(pair, monkeypatch)[1]
+    _set_rich(pair, ASKER, 0)
+    assert "claustrum wait" in _ask(pair, monkeypatch)[1]
+
+
+def test_the_hook_records_whether_the_pane_is_rich_once(m, monkeypatch):
+    calls = []
+    monkeypatch.setenv("TMUX_PANE", "%9")
+    monkeypatch.setattr(m, "_pane_rich_name", lambda pane: calls.append(pane) or (True, "rich-one"))
+    _start(m, **{ASKER: "asker"})
+    _start(m, **{ASKER: "asker"})
+    db = m.get_db()
+    assert db.execute("SELECT rich FROM sessions WHERE uid = ?", (ASKER,)).fetchone()["rich"] == 1
+    db.close()
+    assert calls == ["%9"]
+
+
+def test_an_unreachable_tmux_leaves_the_rich_flag_unknown(m, monkeypatch):
+    monkeypatch.setenv("TMUX_PANE", "%9")
+    monkeypatch.setattr(m, "_pane_rich_name", lambda pane: (False, None))
+    _start(m, **{ASKER: "asker"})
+    db = m.get_db()
+    assert db.execute("SELECT rich FROM sessions WHERE uid = ?", (ASKER,)).fetchone()["rich"] is None
+    db.close()
+
+
+def test_pane_rich_name_reports_a_sandboxed_tmux_as_unreachable(m, monkeypatch):
+    def run(argv, **kw):
+        return types.SimpleNamespace(returncode=1, stdout="",
+                                     stderr="error connecting to /private/tmp/tmux-502/default")
+    monkeypatch.setattr(m.subprocess, "run", run)
+    assert m._pane_rich_name("%1") == (False, None)
+    monkeypatch.setattr(m.subprocess, "run",
+                        lambda argv, **kw: types.SimpleNamespace(returncode=0, stdout="s1\t/x/base\n", stderr=""))
+    assert m._pane_rich_name("%1") == (True, "s1")
+    monkeypatch.setattr(m.subprocess, "run",
+                        lambda argv, **kw: types.SimpleNamespace(returncode=0, stdout="s1\t\n", stderr=""))
+    assert m._pane_rich_name("%1") == (True, None)
+
+
+def test_the_bash_hook_starts_a_watcher_for_claustrum_reply(m, monkeypatch):
+    spawned = []
+    monkeypatch.setattr(m, "_spawn_push_watch", spawned.append)
+    monkeypatch.setattr(m, "_overlap_gate", lambda data: None)
+    for command in ('claustrum reply --re 4 --body "x"', "ls -la", "echo claustrum replying"):
+        payload = {"session_id": ANSWERER, "tool_name": "Bash",
+                   "tool_input": {"command": command}}
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+        m.hook_pre_tool(None)
+    assert spawned == [ANSWERER]
+
+
+def test_the_prompt_hook_restarts_a_lost_push(pair, monkeypatch):
+    spawned = []
+    monkeypatch.setattr(pair, "_rich_session_of", lambda db, uid: pair.UNREACHABLE)
+    qid, _ = _ask(pair, monkeypatch)
+    _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    monkeypatch.setattr(pair, "_spawn_push_watch", lambda uid, wait=None: spawned.append((uid, wait)))
+    _prompt(pair, monkeypatch, ANSWERER)
+    assert spawned == [(ANSWERER, 0)]
+
+
+def test_a_pane_not_yet_rich_is_asked_again(m, monkeypatch):
+    answers = iter([(True, None), (True, "late-rich")])
+    monkeypatch.setenv("TMUX_PANE", "%9")
+    monkeypatch.setattr(m, "_pane_rich_name", lambda pane: next(answers))
+    _start(m, **{ASKER: "asker"})
+    _start(m, **{ASKER: "asker"})
+    db = m.get_db()
+    assert db.execute("SELECT rich FROM sessions WHERE uid = ?", (ASKER,)).fetchone()["rich"] == 1
+    db.close()
+
+
+def test_any_tmux_error_is_unreachable_not_plain(m, monkeypatch):
+    monkeypatch.setattr(m.subprocess, "run", lambda argv, **kw: types.SimpleNamespace(
+        returncode=1, stdout="", stderr="no server running on /private/tmp/tmux-502/default"))
+    assert m._pane_rich_name("%1") == (False, None)
+
+
+def test_the_final_drain_gives_up_on_an_unreachable_tmux(pair, monkeypatch):
+    monkeypatch.setattr(pair, "_rich_session_of", lambda db, uid: pair.UNREACHABLE)
+    qid, _ = _ask(pair, monkeypatch)
+    _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    pair.cmd_push_pending(types.SimpleNamespace(uid=ANSWERER, wait=0, after=0))
+    row = _reply_row(pair, qid)
+    assert row["push_pending"] == 0 and row["read_at"] is None
+    assert "3001" in _prompt(pair, monkeypatch, ASKER)
+
+
+def test_the_watcher_waits_for_the_reply_it_was_started_for(pair, monkeypatch):
+    pushed = []
+    monkeypatch.setattr(pair, "_rich_session_of", lambda db, uid: pair.UNREACHABLE)
+    old_q, _ = _ask(pair, monkeypatch)
+    _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=old_q, body="old")
+    new_q, _ = _ask(pair, monkeypatch, body="second?")
+    db = pair.get_db()
+    after = db.execute("SELECT MAX(id) FROM messages").fetchone()[0]
+    db.close()
+
+    monkeypatch.setattr(pair, "_push_reply", lambda s, text, q: pushed.append(q) or True)
+    sleeps = []
+
+    def answer_during_sleep(_):
+        # The `claustrum reply` the hook saw lands while the watcher polls.
+        sleeps.append(1)
+        if len(sleeps) == 1:
+            monkeypatch.setattr(pair, "_rich_session_of", lambda db, uid: pair.UNREACHABLE)
+            pair.cmd_reply(types.SimpleNamespace(uid=ANSWERER, re=new_q, body="new"))
+            monkeypatch.setattr(pair, "_rich_session_of", lambda db, uid: "asker")
+
+    monkeypatch.setattr(pair, "_rich_session_of", lambda db, uid: "asker")
+    monkeypatch.setattr(pair.time, "sleep", answer_during_sleep)
+    monkeypatch.setattr("sys.stdout", io.StringIO())
+    pair.cmd_push_pending(types.SimpleNamespace(uid=ANSWERER, wait=60, after=after))
+    assert pushed == [old_q, new_q]
+
+
+def test_a_pushed_reply_skips_the_socket_wake(pair, monkeypatch):
+    socket_pushes = []
+    monkeypatch.setenv("CLAUSTRUM_SOCKET_PUSH", "1")
+    monkeypatch.setattr(pair, "_socket_push", lambda *a: socket_pushes.append(a) or True)
+    monkeypatch.setattr(pair, "_rich_session_of", lambda db, uid: "asker")
+    monkeypatch.setattr(pair, "_push_reply", lambda *a: True)
+    db = pair.get_db()
+    db.execute("UPDATE sessions SET msg_socket = 'uds:/x' WHERE uid = ?", (ASKER,))
+    db.commit()
+    db.close()
+    qid, _ = _ask(pair, monkeypatch)
+    socket_pushes.clear()
+    _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
+    assert socket_pushes == []

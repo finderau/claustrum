@@ -221,6 +221,12 @@ claustrum send --uid <your-id> --to <their-id> --body "don't touch middleware.ts
 # one whose pane another session has taken over, is never pushed: the reply
 # waits unread for its uid. A question takes one reply. --uid defaults to
 # $CLAUDE_CODE_SESSION_ID for all three.
+#
+# An agent's sandbox can't reach tmux, so both tmux steps run from hooks, which
+# run outside it: the hook records once per session whether its pane is rich
+# (which `ask` reads), and the Bash PreToolUse hook, on seeing `claustrum reply`,
+# starts a detached `claustrum push-pending` that pushes the reply once it's
+# written. A watcher that dies is restarted by the answerer's next prompt.
 claustrum ask --to api-tests --body "which port does the stub server use?"
 claustrum reply --re 42 --body "3001"
 claustrum wait --re 42 --timeout 1800

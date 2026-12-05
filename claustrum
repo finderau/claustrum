@@ -1962,8 +1962,12 @@ def _init_schema(db):
     # drift_prompted are vestigial (the reclassify-on-drift mechanism was removed —
     # a session classifies once and is never auto-revisited); the columns are kept
     # so existing DBs don't error and are zeroed on an explicit reclassify.
-    if "reply_to" not in {r["name"] for r in db.execute("PRAGMA table_info(messages)")}:
+    message_columns = {r["name"] for r in db.execute("PRAGMA table_info(messages)")}
+    if "reply_to" not in message_columns:
         db.execute("ALTER TABLE messages ADD COLUMN reply_to INTEGER")
+    # push_pending: a reply still to be pushed to a rich asker as a new turn.
+    if "push_pending" not in message_columns:
+        db.execute("ALTER TABLE messages ADD COLUMN push_pending INTEGER NOT NULL DEFAULT 0")
     existing = {r["name"] for r in db.execute("PRAGMA table_info(sessions)")}
     work_start_columns = {r["name"] for r in db.execute("PRAGMA table_info(work_starts)")}
     for col, decl in (("opening_id", "TEXT"), ("plan_key", "TEXT"), ("repo", "TEXT"),
@@ -2068,6 +2072,10 @@ def _init_schema(db):
         #   agent — best-effort agent kind (claude/agy/codex/…) for the roster
         #     and for reasoning about which transport a target supports.
         ("msg_socket", "TEXT"),
+        # rich: 1 once a hook saw the session's pane is a wa rich session (takes
+        # `wa --send`), NULL otherwise. Hooks run outside the
+        # agent's sandbox, which can't reach tmux, so this is read there once.
+        ("rich", "INTEGER"),
         ("agent", "TEXT"),
         ("end_reason", "TEXT"),
         ("last_activity", "REAL"),
@@ -3290,6 +3298,12 @@ def _ensure_session(db, uid, cwd=None, inherit_classification=True):
          label, cwd, now, now, host, pane, pid, boot, private, msg_socket, agent,
          clean_seed),
     )
+    if pane and db.execute("SELECT rich FROM sessions WHERE uid = ?",
+                           (uid,)).fetchone()["rich"] is None:
+        # Only a positive answer is kept: wa may mark the pane rich just after
+        # the first hook runs, so "not rich" is asked again next time.
+        if _pane_rich_name(pane)[1]:
+            db.execute("UPDATE sessions SET rich = 1 WHERE uid = ?", (uid,))
     # Retire any predecessor rows in this same pane (a relaunch mints a new UID
     # but reuses the pane) so one lineage never shows as two sessions.
     _retire_pane_predecessors(db, uid, host, boot, pane,
@@ -5018,6 +5032,9 @@ def hook_prompt(_args):
     clean = _clean_room(uid)
 
     _ensure_session(db, uid, cwd)
+    # A reply whose push-pending watcher died is pushed now, off the hook's path.
+    if _has_pending_push(db, uid):
+        _spawn_push_watch(uid, wait=0)
     # Reap dead same-host sessions (and release their stale claims) using
     # tmux/boot ground truth, so the roster below reflects who's actually alive.
     _reap_dead(db, now)
@@ -5399,6 +5416,9 @@ def hook_pre_tool(_args):
         raise
     except Exception:
         pass
+
+    if tool_name == "Bash" and REPLY_COMMAND.search(tool_input.get("command") or ""):
+        _spawn_push_watch(uid)
 
     if tool_name not in ("Edit", "Write"):
         return
@@ -6827,14 +6847,34 @@ def _own_uid(args):
     return uid
 
 
+UNREACHABLE = object()
+
+
+def _pane_rich_name(pane):
+    """(reachable, name): the wa rich tmux session in `pane`, None when the pane
+    isn't rich. reachable is False when tmux can't be asked, e.g. from inside an
+    agent's sandbox."""
+    try:
+        res = subprocess.run(
+            ["tmux", "display-message", "-t", pane, "-p", "#{session_name}\t#{@wa-rich}"],
+            capture_output=True, text=True, timeout=2,
+        )
+    except Exception:
+        return False, None
+    if res.returncode != 0:
+        return False, None
+    name, _, rich = res.stdout.strip().partition("\t")
+    return True, (name if name and rich else None)
+
+
 def _rich_session_of(db, uid):
-    """The wa rich tmux session hosting `uid`, or None. Only a rich session can
-    take a pushed prompt (`wa --send`); a terminal one reads replies on its next
-    prompt or through `wait`. A pane that another live session has taken over
-    belongs to that session, so a late reply to its predecessor is not pushed
-    into it; it waits unread for the asker's uid instead."""
+    """The wa rich tmux session hosting `uid`; None when it can't take a pushed
+    prompt (`wa --send`), so it reads replies on its next prompt or through
+    `wait`; UNREACHABLE when tmux can't be asked from here. A pane another live
+    session has taken over belongs to that session, so a late reply to its
+    predecessor is not pushed into it; it waits unread for the asker's uid."""
     row = db.execute(
-        f"SELECT tmux_pane FROM sessions WHERE uid = ? AND {LIVE_STATUS}", (uid,)
+        f"SELECT tmux_pane, rich FROM sessions WHERE uid = ? AND {LIVE_STATUS}", (uid,)
     ).fetchone()
     pane = row["tmux_pane"] if row else None
     if not pane or db.execute(
@@ -6842,15 +6882,8 @@ def _rich_session_of(db, uid):
         (pane, uid),
     ).fetchone():
         return None
-    try:
-        out = subprocess.run(
-            ["tmux", "display-message", "-t", pane, "-p", "#{session_name}\t#{@wa-rich}"],
-            capture_output=True, text=True, timeout=2,
-        ).stdout.strip()
-    except Exception:
-        return None
-    name, _, rich = out.partition("\t")
-    return name if name and rich else None
+    reachable, name = _pane_rich_name(pane)
+    return name if reachable else UNREACHABLE
 
 
 def _push_reply(session, reply_text, qid):
@@ -6883,10 +6916,10 @@ def cmd_ask(args):
     qid = _deliver(db, uid, to_uid, "question", args.body)
     db.commit()
     name = _session_name(db, to_uid)
-    rich = _rich_session_of(db, uid)
+    rich = db.execute("SELECT rich FROM sessions WHERE uid = ?", (uid,)).fetchone()
     db.close()
     print(f"Asked {name} (question #{qid}).")
-    if rich:
+    if rich and rich["rich"]:
         print("The answer arrives as a new turn in this session; carry on, don't wait.")
     else:
         print("Wait for it in the BACKGROUND so this turn isn't blocked: "
@@ -6909,8 +6942,6 @@ def cmd_reply(args):
         sys.exit(f"claustrum: question #{args.re} was not asked of this session")
     asker = q["from_uid"]
     name = _session_name(db, asker)
-    # A clean room reads the reply only after reconnect, so it is never pushed.
-    session = None if _recipient_clean(db, asker) else _rich_session_of(db, asker)
     # The write lock makes the answered check and the insert one step, so two
     # concurrent replies can't both land.
     db.execute("BEGIN IMMEDIATE")
@@ -6923,34 +6954,117 @@ def cmd_reply(args):
         db.rollback()
         sys.exit(f"claustrum: question #{args.re} is already answered; "
                  f"follow up with `claustrum send --to {asker}`")
-    next_prompt = f"Replied to {name} (question #{q['id']}); they'll see it on their next prompt."
     # Answered means read, so cleanup expires the question with its answer.
     db.execute("UPDATE messages SET read_at = COALESCE(read_at, ?) WHERE id = ?",
                (time.time(), q["id"]))
-    if not session:
-        _deliver(db, uid, asker, "reply", args.body, reply_to=q["id"])
-        db.commit()
-        db.close()
-        print(next_prompt)
-        return
-    # Recorded read before the push: a slow push may still land, and showing the
-    # answer twice is worse than once late. Unread again only on a definite miss.
-    rid = _insert_message(db, uid, asker, "reply", args.body, reply_to=q["id"])
-    db.execute("UPDATE messages SET read_at = ? WHERE id = ?", (time.time(), rid))
-    db.commit()
-    text = _format_reply(_session_name(db, uid), uid, q["id"], args.body)
-    pushed = _push_reply(session, text, q["id"])
-    if pushed is False:
-        db.execute("UPDATE messages SET read_at = NULL WHERE id = ?", (rid,))
-        db.commit()
-        print(next_prompt)
-    elif pushed is None:
-        print(f"Replied to {name} (question #{q['id']}), but the push timed out and "
-              "may not have arrived. If they don't pick it up, follow up with "
-              f"`claustrum send --to {asker}`.")
+    # A clean room reads the reply only after reconnect, so it is never pushed.
+    # A reply to be pushed skips _deliver's socket wake so it doesn't arrive twice.
+    if _recipient_clean(db, asker):
+        rid = _deliver(db, uid, asker, "reply", args.body, reply_to=q["id"])
     else:
-        print(f"Replied to {name} (question #{q['id']}); delivered as a new turn.")
+        rid = _insert_message(db, uid, asker, "reply", args.body, reply_to=q["id"])
+        db.execute("UPDATE messages SET push_pending = 1 WHERE id = ?", (rid,))
+    db.commit()
+    outcome = _drain_pushes(db, uid).get(rid)
     db.close()
+    head = f"Replied to {name} (question #{q['id']})"
+    print({
+        "pushed": f"{head}; delivered as a new turn.",
+        "timeout": f"{head}, but the push timed out and may not have arrived. If they "
+                   f"don't pick it up, follow up with `claustrum send --to {asker}`.",
+        "deferred": f"{head}; it should reach them as a new turn shortly, and if not, "
+                    "on their next prompt.",
+    }.get(outcome, f"{head}; they'll see it on their next prompt."))
+
+
+def _drain_pushes(db, from_uid, final=False):
+    """Push each pending reply `from_uid` sent to its rich asker as a new turn.
+    Returns {reply id: 'pushed' | 'timeout' | 'next-prompt' | 'deferred'};
+    'deferred' rows stay pending because tmux can't be reached from here (the
+    agent's sandbox), for a hook-spawned `push-pending` to finish. A `final`
+    drain runs outside the sandbox, so an unreachable tmux there means no push:
+    the reply is left for the asker's next prompt."""
+    outcomes = {}
+    rows = db.execute(
+        "SELECT id, to_uid, body, reply_to FROM messages "
+        "WHERE from_uid = ? AND push_pending = 1 ORDER BY id", (from_uid,)
+    ).fetchall()
+    for r in rows:
+        session = _rich_session_of(db, r["to_uid"])
+        if session is UNREACHABLE:
+            if not final:
+                outcomes[r["id"]] = "deferred"
+                continue
+            session = None
+        # Claimed atomically so a concurrent drain can't push it too. Recorded read
+        # before the push: a slow push may still land, and showing the answer
+        # twice is worse than once late. Unread again on a definite miss.
+        claimed = db.execute(
+            "UPDATE messages SET push_pending = 0, read_at = ? "
+            "WHERE id = ? AND push_pending = 1 AND read_at IS NULL",
+            (time.time(), r["id"]),
+        ).rowcount if session else 0
+        db.execute("UPDATE messages SET push_pending = 0 WHERE id = ?", (r["id"],))
+        db.commit()
+        if not claimed:
+            # Shown on a prompt already, or no rich session to push into.
+            outcomes[r["id"]] = "next-prompt"
+            continue
+        text = _format_reply(_session_name(db, from_uid), from_uid, r["reply_to"], r["body"])
+        pushed = _push_reply(session, text, r["reply_to"])
+        if pushed is False:
+            db.execute("UPDATE messages SET read_at = NULL WHERE id = ?", (r["id"],))
+            db.commit()
+        outcomes[r["id"]] = {True: "pushed", None: "timeout", False: "next-prompt"}[pushed]
+    return outcomes
+
+
+def _has_pending_push(db, uid):
+    return db.execute("SELECT 1 FROM messages WHERE from_uid = ? AND push_pending = 1 LIMIT 1",
+                      (uid,)).fetchone() is not None
+
+
+PUSH_WATCH_SECONDS = 120
+REPLY_COMMAND = re.compile(r"\bclaustrum\s+reply\b")
+
+
+def _spawn_push_watch(uid, wait=PUSH_WATCH_SECONDS):
+    """Start a detached `push-pending` from a hook, outside the agent's sandbox,
+    so a reply the sandboxed `claustrum reply` couldn't push is pushed as soon as
+    it's written. Best-effort; never raises."""
+    if not uid or uid == "unknown" or os.environ.get("CLAUSTRUM_DISABLED") == "1":
+        return
+    try:
+        db = get_db()
+        after = db.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
+        db.close()
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "push-pending", "--uid", uid,
+             "--wait", str(wait), "--after", str(after)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+            start_new_session=True, close_fds=True,
+        )
+    except Exception:
+        pass
+
+
+def cmd_push_pending(args):
+    """Push `--uid`'s pending replies. With `--wait`, keep watching until a reply
+    newer than message `--after` (the `claustrum reply` the hook saw start) has
+    been written and pushed, or the wait runs out."""
+    deadline = time.time() + args.wait
+    while True:
+        db = get_db()
+        if _has_pending_push(db, args.uid):
+            _drain_pushes(db, args.uid, final=True)
+        done = db.execute(
+            "SELECT 1 FROM messages WHERE from_uid = ? AND type = 'reply' AND id > ?",
+            (args.uid, args.after),
+        ).fetchone()
+        db.close()
+        if done or time.time() >= deadline:
+            return
+        time.sleep(1)
 
 
 def _reply_to(db, uid, qid):
@@ -7846,6 +7960,10 @@ def main():
     p.add_argument("--uid", help="Your session UID (default: $CLAUDE_CODE_SESSION_ID)")
     p.add_argument("--re", type=int, required=True, help="Question id")
     p.add_argument("--body", required=True)
+    p = sub.add_parser("push-pending", help="Push this session's pending replies (internal; spawned by the Bash hook)")
+    p.add_argument("--uid", required=True)
+    p.add_argument("--wait", type=int, default=0, help="Seconds to wait for a reply to appear")
+    p.add_argument("--after", type=int, default=0, help="Wait for a reply newer than this message id")
     p = sub.add_parser("wait", help="Block until a question is answered (run in the background)")
     p.add_argument("--uid", help="Your session UID (default: $CLAUDE_CODE_SESSION_ID)")
     p.add_argument("--re", type=int, required=True, help="Question id")
@@ -8015,6 +8133,8 @@ def main():
         cmd_reply(args)
     elif args.command == "wait":
         cmd_wait(args)
+    elif args.command == "push-pending":
+        cmd_push_pending(args)
     elif args.command == "notify":
         cmd_notify(args)
     elif args.command == "claim":
