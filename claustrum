@@ -3271,6 +3271,7 @@ def _ensure_session(db, uid, cwd=None, inherit_classification=True):
     msg_socket = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET") or None
     agent = _agent_kind(label)
     clean_seed = 1 if _clean_env_seed() else 0
+    prior = db.execute("SELECT tmux_pane FROM sessions WHERE uid = ?", (uid,)).fetchone()
     db.execute(
         """
         INSERT INTO sessions
@@ -3298,6 +3299,8 @@ def _ensure_session(db, uid, cwd=None, inherit_classification=True):
          label, cwd, now, now, host, pane, pid, boot, private, msg_socket, agent,
          clean_seed),
     )
+    if pane and prior and prior["tmux_pane"] != pane:
+        db.execute("UPDATE sessions SET rich = NULL WHERE uid = ?", (uid,))
     if pane and db.execute("SELECT rich FROM sessions WHERE uid = ?",
                            (uid,)).fetchone()["rich"] is None:
         # Only a positive answer is kept: wa may mark the pane rich just after
@@ -5417,8 +5420,9 @@ def hook_pre_tool(_args):
     except Exception:
         pass
 
-    if tool_name == "Bash" and REPLY_COMMAND.search(tool_input.get("command") or ""):
-        _spawn_push_watch(uid)
+    replies = len(REPLY_COMMAND.findall(tool_input.get("command") or "")) if tool_name == "Bash" else 0
+    if replies:
+        _spawn_push_watch(uid, expect=replies)
 
     if tool_name not in ("Edit", "Write"):
         return
@@ -6990,6 +6994,12 @@ def _drain_pushes(db, from_uid, final=False):
         "WHERE from_uid = ? AND push_pending = 1 ORDER BY id", (from_uid,)
     ).fetchall()
     for r in rows:
+        if _recipient_clean(db, r["to_uid"]):
+            # Became a clean room after the reply was written: read on reconnect.
+            db.execute("UPDATE messages SET push_pending = 0 WHERE id = ?", (r["id"],))
+            db.commit()
+            outcomes[r["id"]] = "next-prompt"
+            continue
         session = _rich_session_of(db, r["to_uid"])
         if session is UNREACHABLE:
             if not final:
@@ -7008,6 +7018,8 @@ def _drain_pushes(db, from_uid, final=False):
         db.commit()
         if not claimed:
             # Shown on a prompt already, or no rich session to push into.
+            if not session:
+                _socket_wake(db, from_uid, r["to_uid"], r["body"])
             outcomes[r["id"]] = "next-prompt"
             continue
         text = _format_reply(_session_name(db, from_uid), from_uid, r["reply_to"], r["body"])
@@ -7019,6 +7031,17 @@ def _drain_pushes(db, from_uid, final=False):
     return outcomes
 
 
+def _socket_wake(db, from_uid, to_uid, body):
+    """The socket wake _deliver gives a non-rich recipient, skipped at reply time
+    so a rich-pane push doesn't also arrive by socket."""
+    if not os.environ.get("CLAUSTRUM_SOCKET_PUSH"):
+        return
+    row = db.execute("SELECT msg_socket FROM sessions WHERE uid = ? AND status = 'active'",
+                     (to_uid,)).fetchone()
+    if row and row["msg_socket"]:
+        _socket_push(row["msg_socket"], from_uid, body)
+
+
 def _has_pending_push(db, uid):
     return db.execute("SELECT 1 FROM messages WHERE from_uid = ? AND push_pending = 1 LIMIT 1",
                       (uid,)).fetchone() is not None
@@ -7028,7 +7051,7 @@ PUSH_WATCH_SECONDS = 120
 REPLY_COMMAND = re.compile(r"\bclaustrum\s+reply\b")
 
 
-def _spawn_push_watch(uid, wait=PUSH_WATCH_SECONDS):
+def _spawn_push_watch(uid, wait=PUSH_WATCH_SECONDS, expect=1):
     """Start a detached `push-pending` from a hook, outside the agent's sandbox,
     so a reply the sandboxed `claustrum reply` couldn't push is pushed as soon as
     it's written. Best-effort; never raises."""
@@ -7040,7 +7063,7 @@ def _spawn_push_watch(uid, wait=PUSH_WATCH_SECONDS):
         db.close()
         subprocess.Popen(
             [sys.executable, os.path.abspath(__file__), "push-pending", "--uid", uid,
-             "--wait", str(wait), "--after", str(after)],
+             "--wait", str(wait), "--after", str(after), "--expect", str(expect)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
             start_new_session=True, close_fds=True,
         )
@@ -7049,20 +7072,23 @@ def _spawn_push_watch(uid, wait=PUSH_WATCH_SECONDS):
 
 
 def cmd_push_pending(args):
-    """Push `--uid`'s pending replies. With `--wait`, keep watching until a reply
-    newer than message `--after` (the `claustrum reply` the hook saw start) has
-    been written and pushed, or the wait runs out."""
+    """Push `--uid`'s pending replies. With `--wait`, keep watching until
+    `--expect` replies newer than message `--after` (the `claustrum reply`
+    commands the hook saw start) have been written and pushed, or the wait runs
+    out."""
     deadline = time.time() + args.wait
+    expect = getattr(args, "expect", 1)
     while True:
         db = get_db()
+        # Counted before draining, so a reply landing in between is drained next pass.
+        written = db.execute(
+            "SELECT COUNT(*) FROM messages WHERE from_uid = ? AND type = 'reply' AND id > ?",
+            (args.uid, args.after),
+        ).fetchone()[0]
         if _has_pending_push(db, args.uid):
             _drain_pushes(db, args.uid, final=True)
-        done = db.execute(
-            "SELECT 1 FROM messages WHERE from_uid = ? AND type = 'reply' AND id > ?",
-            (args.uid, args.after),
-        ).fetchone()
         db.close()
-        if done or time.time() >= deadline:
+        if written >= expect or time.time() >= deadline:
             return
         time.sleep(1)
 
@@ -7963,7 +7989,8 @@ def main():
     p = sub.add_parser("push-pending", help="Push this session's pending replies (internal; spawned by the Bash hook)")
     p.add_argument("--uid", required=True)
     p.add_argument("--wait", type=int, default=0, help="Seconds to wait for a reply to appear")
-    p.add_argument("--after", type=int, default=0, help="Wait for a reply newer than this message id")
+    p.add_argument("--after", type=int, default=0, help="Wait for replies newer than this message id")
+    p.add_argument("--expect", type=int, default=1, help="How many such replies to wait for")
     p = sub.add_parser("wait", help="Block until a question is answered (run in the background)")
     p.add_argument("--uid", help="Your session UID (default: $CLAUDE_CODE_SESSION_ID)")
     p.add_argument("--re", type=int, required=True, help="Question id")

@@ -224,9 +224,10 @@ claustrum send --uid <your-id> --to <their-id> --body "don't touch middleware.ts
 #
 # An agent's sandbox can't reach tmux, so both tmux steps run from hooks, which
 # run outside it: the hook records once per session whether its pane is rich
-# (which `ask` reads), and the Bash PreToolUse hook, on seeing `claustrum reply`,
-# starts a detached `claustrum push-pending` that pushes the reply once it's
-# written. A watcher that dies is restarted by the answerer's next prompt.
+# (which `ask` reads, re-asked when it moves pane), and the Bash PreToolUse hook,
+# on seeing `claustrum reply`, starts a detached `claustrum push-pending` that
+# pushes each reply in that command once it's written. A watcher that dies is
+# restarted by the answerer's next prompt.
 claustrum ask --to api-tests --body "which port does the stub server use?"
 claustrum reply --re 42 --body "3001"
 claustrum wait --re 42 --timeout 1800
