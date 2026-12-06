@@ -6729,10 +6729,13 @@ def _deliver(db, from_uid, to_uid, mtype, body, reply_to=None):
     # decides, else the env seed it recorded at registration.
     if to and os.environ.get("CLAUSTRUM_SOCKET_PUSH"):
         row = db.execute(
-            "SELECT msg_socket FROM sessions WHERE uid = ? AND status = 'active'",
+            "SELECT msg_socket, last_activity, started_at FROM sessions WHERE uid = ? AND status = 'active'",
             (to,),
         ).fetchone()
-        if row and row["msg_socket"] and not _recipient_clean(db, to):
+        now = time.time()
+        last_act = (row["last_activity"] if row and row["last_activity"] else (row["started_at"] if row else 0)) or 0
+        is_recent = row and (now - last_act <= 900)
+        if row and row["msg_socket"] and is_recent and not _recipient_clean(db, to):
             _socket_push(row["msg_socket"], from_uid, body)
     return msg_id
 
@@ -7037,9 +7040,12 @@ def _socket_wake(db, from_uid, to_uid, body):
     so a rich-pane push doesn't also arrive by socket."""
     if not os.environ.get("CLAUSTRUM_SOCKET_PUSH"):
         return
-    row = db.execute("SELECT msg_socket FROM sessions WHERE uid = ? AND status = 'active'",
+    row = db.execute("SELECT msg_socket, last_activity, started_at FROM sessions WHERE uid = ? AND status = 'active'",
                      (to_uid,)).fetchone()
-    if row and row["msg_socket"]:
+    now = time.time()
+    last_act = (row["last_activity"] if row and row["last_activity"] else (row["started_at"] if row else 0)) or 0
+    is_recent = row and (now - last_act <= 900)
+    if row and row["msg_socket"] and is_recent:
         _socket_push(row["msg_socket"], from_uid, body)
 
 
