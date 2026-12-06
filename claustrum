@@ -3546,14 +3546,20 @@ def _classify_cmd_judge(mode, signal, candidates):
 
 
 def _find_antigravity_by_pid(pid):
-    """Find the conversation ID for an antigravity (agy-bin) process by checking open files."""
+    """Find the conversation ID for an antigravity (agy-bin) process by checking open files.
+    Checks descendant processes so calling on a runner or shell wrapper still finds agy-bin."""
     if not pid:
         return None
+    pids = _descendant_pids(pid)
     try:
         r = subprocess.run(
-            ["lsof", "-p", str(pid), "-Fn"],
-            capture_output=True, text=True, timeout=1,
+            ["lsof", "-p", ",".join(str(p) for p in pids), "-Fn"],
+            capture_output=True, text=True, timeout=2,
         )
+        # Check presence lock first (active session lock) or brain directory
+        m = re.search(r"/\.gemini/antigravity-cli/presence/([0-9a-f-]{36})\.lock", r.stdout)
+        if m:
+            return m.group(1)
         m = re.search(r"/\.gemini/antigravity-cli/brain/([0-9a-f-]{36})", r.stdout)
         if m:
             return m.group(1)
@@ -3778,6 +3784,16 @@ def _find_antigravity_by_cwd(cwd, min_mtime=None):
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
             target = os.path.abspath(cwd)
+            # Never bind generic top-level parent directories by CWD fallback —
+            # multiple unrelated sessions share ~/projects, ~, or /
+            generic_cwds = {
+                os.path.abspath(os.path.expanduser("~")),
+                os.path.abspath(os.path.expanduser("~/projects")),
+                "/",
+                "/tmp",
+            }
+            if target in generic_cwds:
+                return None
             rows = con.execute(
                 "SELECT conversation_id, workspace_uris FROM conversation_summaries "
                 "ORDER BY last_modified_time DESC LIMIT 20"
