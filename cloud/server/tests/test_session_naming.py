@@ -98,9 +98,9 @@ def env(tmp_path, monkeypatch):
     def fake_run(cmd, **_):
         if cmd[:2] == ["tmux", "display-message"]:
             return _Proc(state["live"] + "\n")
-        if cmd[:2] == ["tmux", "rename-session"]:
-            state["renamed_to"] = cmd[-1]
-            return _Proc()
+        if cmd[:2] == ["tmux", "if-shell"]:
+            state["renamed_to"] = cmd[-1].split()[1]
+            return _Proc(state["renamed_to"] + "\n")
         raise AssertionError(cmd)
 
     monkeypatch.setattr(cli.subprocess, "run", fake_run)
@@ -239,7 +239,7 @@ def test_refine_keeps_auto_label_when_tmux_refuses(env, monkeypatch):
     real = cli.subprocess.run
 
     def refuse(cmd, **kw):
-        if cmd[:2] == ["tmux", "rename-session"]:
+        if cmd[:2] == ["tmux", "if-shell"]:
             return _Proc(returncode=1)
         return real(cmd, **kw)
     monkeypatch.setattr(cli.subprocess, "run", refuse)

@@ -2041,6 +2041,7 @@ def _init_schema(db):
         # pane carry-forward never move the session — "classify once, then stop
         # moving". `claustrum reclassify <uid>` clears it to re-run.
         ("classify_locked", "INTEGER DEFAULT 0"),
+        ("classified_at", "REAL"),
         # auto_label: the placeholder name _self_rename_if_generic gave the tmux
         # session. While the live name still equals it, the classification skill
         # may replace it with an LLM-written one; NULL once refined (or never set),
@@ -2781,7 +2782,7 @@ def _self_rename_if_generic(task):
         slug = _slug_from_task(task)
         if not slug or _is_generic_label(slug):
             return None
-        return _rename_tmux_session(pane, slug)
+        return _rename_tmux_session(pane, slug, expected=name)
     except Exception:
         pass
     return None
@@ -2795,17 +2796,32 @@ def _valid_session_name(name):
     return not _is_generic_label(name)
 
 
-def _rename_tmux_session(target, name):
+def _rename_tmux_session(target, name, *, expected=None):
     """Rename the tmux session holding `target` (pane id or session name),
     retrying with a numeric suffix since session names must be unique. Returns
     the name that stuck, else None."""
     for cand in (name, *(f"{name}-{i}" for i in range(2, 6))):
+        if expected is None:
+            cmd = ["rename-session", "-t", target, cand, ";",
+                   "set-option", "-t", target, "@wa-name-source", "user"]
+        else:
+            if not re.fullmatch(r"[a-zA-Z0-9_ -]+", expected):
+                return None
+            condition = (f"#{{&&:#{{==:#{{session_name}},{expected}}},"
+                         "#{&&:#{!=:#{@wa-name-source},user},"
+                         "#{&&:#{!=:#{session_name},#{@wa-goal-title}},"
+                         "#{||:#{==:#{@wa-auto-title},},#{==:#{session_name},#{@wa-auto-title}}}}}}")
+            cmd = ["if-shell", "-F", "-t", target, condition,
+                   f'rename-session {cand} ; set-option @wa-auto-title {cand} ; '
+                   'display-message -p "#{session_name}"']
         r = subprocess.run(
-            ["tmux", "rename-session", "-t", target, cand],
+            ["tmux", *cmd],
             capture_output=True, text=True, timeout=2,
         )
-        if r.returncode == 0:
+        if r.returncode == 0 and (expected is None or r.stdout.strip() == cand):
             return cand
+        if expected is not None and _live_session_name(target) != expected:
+            return None
     return None
 
 
@@ -2896,7 +2912,7 @@ def _refine_auto_name(uid):
                     or _live_session_name(row["tmux_pane"]) != auto):
                 return None
             try:
-                new_name = _rename_tmux_session(row["tmux_pane"], name)
+                new_name = _rename_tmux_session(row["tmux_pane"], name, expected=auto)
             except Exception:
                 return None
             if not new_name:
@@ -3343,7 +3359,8 @@ def _set_local_topic(db, uid, topic, confidence=None, domain=None, lock=False, f
         )
     if lock:
         db.execute(
-            "UPDATE sessions SET classify_locked = 1 WHERE uid = ?", (uid,)
+            "UPDATE sessions SET classify_locked = 1, classified_at = COALESCE(classified_at, ?) WHERE uid = ?",
+            (time.time(), uid),
         )
 
 
@@ -5602,7 +5619,7 @@ def hook_start(_args):
             "topic = NULL, domain = NULL, topic_confidence = NULL, "
             "task = NULL, working_on = NULL, end_reason = NULL, classify_locked = 0, "
             "classify_prompted = 0, classify_attempts = 0, classify_failed = 0, "
-            "classify_spawned_at = NULL, classify_error = NULL, "
+            "classify_spawned_at = NULL, classified_at = NULL, classify_error = NULL, "
             "repo = NULL, branch = NULL, repo_root = NULL "
             "WHERE uid = ?",
             (uid,),

@@ -514,6 +514,11 @@ locked classification is wrong,
 `claustrum reclassify <session-id>` clears the lock so it re-classifies from the
 current transcript on the next cycle.
 
+The local session row records `classified_at` in Unix seconds when its first
+confident classification or deliberate `classify-self` lands. Older and inherited classifications may
+have no timestamp. Automatic renames store their title in tmux so Conductor
+can review it when an agreed goal changes.
+
 **Pane carry-forward is same-task only.** When a tmux pane is relaunched, the new
 lineage inherits the predecessor's classification *only when the labels match*
 (the same task relaunching), so it keeps its collection without a flicker. A pane
