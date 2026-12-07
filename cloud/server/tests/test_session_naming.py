@@ -3,7 +3,10 @@ LLM refine that replaces it once the transcript reflects the real work."""
 
 import importlib.machinery
 import importlib.util
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -99,7 +102,7 @@ def env(tmp_path, monkeypatch):
         if cmd[:2] == ["tmux", "display-message"]:
             return _Proc(state["live"] + "\n")
         if cmd[:2] == ["tmux", "if-shell"]:
-            state["renamed_to"] = cmd[-1].split()[1]
+            state["renamed_to"] = cmd[-1].split()[3]
             return _Proc(state["renamed_to"] + "\n")
         raise AssertionError(cmd)
 
@@ -116,6 +119,30 @@ def _row():
         return db.execute("SELECT label, auto_label FROM sessions WHERE uid = 'u1'").fetchone()
     finally:
         db.close()
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux is unavailable")
+@pytest.mark.parametrize("placeholder", ["✳ session01", "Terminal — #, screen}"])
+def test_automatic_rename_targets_the_intended_pane(monkeypatch, placeholder):
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="claustrum-test-") as socket_dir:
+        socket = str(Path(socket_dir) / "socket")
+        monkeypatch.setenv("TMUX", f"{socket},0,0")
+
+        def tmux(*args):
+            return subprocess.check_output(["tmux", "-S", socket, *args], text=True).strip()
+
+        pane = tmux("-f", "/dev/null", "new-session", "-dP", "-F", "#{pane_id}",
+                    "-s", placeholder.replace("#", "##"))
+        try:
+            other = tmux("new-session", "-dP", "-F", "#{pane_id}", "-s", "unrelated")
+            monkeypatch.setenv("TMUX_PANE", pane)
+            assert tmux("display-message", "-p", "-t", pane, "#{session_name}") == placeholder
+            slug = cli._self_rename_if_generic("Fix gateway auth")
+            assert slug == "fix-gateway-auth"
+            assert tmux("display-message", "-p", "-t", pane, "#{session_name}|#{@wa-auto-title}") == f"{slug}|{slug}"
+            assert tmux("display-message", "-p", "-t", other, "#{session_name}|#{@wa-auto-title}") == "unrelated|"
+        finally:
+            tmux("kill-server")
 
 
 def test_refine_replaces_untouched_placeholder(env):
