@@ -7083,7 +7083,7 @@ def _drain_pushes(db, from_uid, final=False):
     recipient's next prompt."""
     outcomes = {}
     rows = db.execute(
-        "SELECT id, to_uid, type, body, reply_to, push_attempts FROM messages "
+        "SELECT id, from_uid, to_uid, type, body, reply_to, push_attempts FROM messages "
         "WHERE from_uid = ? AND push_pending = 1 ORDER BY id", (from_uid,)
     ).fetchall()
     for r in rows:
@@ -7108,6 +7108,12 @@ def _retry_later(db, r):
     done = attempts >= PUSH_RETRIES
     db.execute("UPDATE messages SET push_attempts = ?, push_pending = ?, read_at = NULL WHERE id = ?",
                (attempts, 0 if done else 1, r["id"]))
+    if done:
+        _insert_message(
+            db, None, r["from_uid"], "info",
+            f"Message #{r['id']} to {r['to_uid']} was not delivered: the recipient "
+            f"has no prompt hook and pushing to it failed {PUSH_RETRIES} times. "
+            f"Follow up another way.")
     db.commit()
     return "next-prompt" if done else "deferred"
 
@@ -7120,7 +7126,7 @@ def _drain_one(db, from_uid, r, final):
         db.commit()
         return "next-prompt"
     # An asker was told its answer arrives as a new turn, so a reply wakes it.
-    dormant = r["type"] != "reply" and not _wakeable(db, to)
+    dormant = not (r["type"] == "reply" and r["reply_to"]) and not _wakeable(db, to)
     session = None if dormant else _rich_session_of(db, to)
     if session is UNREACHABLE:
         if not final:
