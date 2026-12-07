@@ -404,7 +404,8 @@ def test_installer_hooks_gate_tools_and_prefilters_bash(tmp_path, monkeypatch):
     for cmd in ("git switch -c feat/y", "git switch --create feat/y",
                 "git worktree add ../wt -b feat/z", "git checkout -B feat/x"):
         assert run_bash_hook(cmd) == 2, cmd
-    assert run_bash_hook('claustrum reply --re 4 --body "x"') == 2
+    for cmd in ('claustrum reply --re 4 --body "x"', 'claustrum send --to x --body "y"', 'claustrum ask --to x --body "y"'):
+        assert run_bash_hook(cmd) == 2, cmd
     assert run_bash_hook("git checkout -b feat/x") == 2
     assert json.loads(seen.read_text())["tool_input"]["command"] == "git checkout -b feat/x"
 
