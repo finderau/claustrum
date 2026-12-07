@@ -734,7 +734,8 @@ def test_a_failed_push_to_codex_is_retried_then_given_up(m, monkeypatch):
     _codex(m)
     attempts = []
     monkeypatch.setattr(m, "_rich_session_of", lambda db, uid: "codex-peer")
-    monkeypatch.setattr(m, "_push_prompt", lambda *a, **k: attempts.append(1) or False)
+    monkeypatch.setattr(m, "_push_prompt",
+                        lambda s, text, *a, **k: "\nhi\n" in text and attempts.append(1) or False)
     _run(m, monkeypatch, m.cmd_send, uid=ASKER, to="codex-peer", to_email=None, type="info", body="hi")
     db = m.get_db()
     for _ in range(m.PUSH_RETRIES + 3):
@@ -798,3 +799,44 @@ def test_the_bash_hook_starts_a_watcher_for_send_and_ask(m, monkeypatch):
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
         m.hook_pre_tool(None)
     assert spawned == [1, 1]
+
+
+def _give_up(m, monkeypatch, sender_rich=None):
+    attempts = []
+    monkeypatch.setattr(m, "_rich_session_of",
+                        lambda db, uid: "codex-peer" if uid == CODEX else (sender_rich or {}).get(uid))
+    pushed = []
+
+    def push(session, text, qid=None):
+        if session == "codex-peer":
+            attempts.append(1)
+            return False
+        pushed.append((session, text))
+        return True
+
+    monkeypatch.setattr(m, "_push_prompt", push)
+    _run(m, monkeypatch, m.cmd_send, uid=ASKER, to="codex-peer", to_email=None, type="info", body="hi")
+    db = m.get_db()
+    for _ in range(m.PUSH_RETRIES + 2):
+        m._drain_all_pushes(db)
+    db.close()
+    return pushed
+
+
+def test_the_give_up_notice_reaches_a_hooked_senders_prompt(m, monkeypatch):
+    _start(m, **{ASKER: "asker"})
+    _codex(m)
+    monkeypatch.setattr(m, "_wakeable", lambda db, uid: uid == CODEX)
+    _give_up(m, monkeypatch)
+    assert "was not delivered" in _prompt(m, monkeypatch, ASKER)
+
+
+def test_the_give_up_notice_is_pushed_to_a_rich_sender(m, monkeypatch):
+    _start(m, **{ASKER: "asker"})
+    _codex(m)
+    pushed = _give_up(m, monkeypatch, {ASKER: "asker"})
+    assert len(pushed) == 1
+    session, text = pushed[0]
+    assert session == "asker"
+    assert text.startswith("[claustrum-message from claustrum]\nMessage #")
+    assert "Reply if needed" not in text

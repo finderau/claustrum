@@ -2557,7 +2557,7 @@ def _unread_messages(db, uid):
                (SELECT label FROM sessions WHERE uid = m.from_uid) AS from_label
         FROM messages m
         WHERE m.read_at IS NULL
-          AND ((m.to_uid = ? AND m.from_uid != ?)
+          AND ((m.to_uid = ? AND m.from_uid IS NOT ?)
                OR (m.to_uid IS NULL AND m.created_at >= ?
                    AND m.id IN (SELECT message_id FROM message_recipients
                                 WHERE uid = ? AND read_at IS NULL)))
@@ -7031,6 +7031,8 @@ def _push_text(db, from_uid, r):
         return (f"[claustrum-question #{r['id']} from {who} ({from_uid})]\n{body}\n"
                 f"[/claustrum-question]\nAnswer it: claustrum reply --uid {to} "
                 f"--re {r['id']} --body \"...\"")
+    if not from_uid:
+        return f"[claustrum-message from claustrum]\n{body}\n[/claustrum-message]"
     return (f"[claustrum-message from {who} ({from_uid})]\n{body}\n"
             f"[/claustrum-message]\nReply if needed: claustrum send --uid {to} "
             f"--to {from_uid} --body \"...\"")
@@ -7084,7 +7086,7 @@ def _drain_pushes(db, from_uid, final=False):
     outcomes = {}
     rows = db.execute(
         "SELECT id, from_uid, to_uid, type, body, reply_to, push_attempts FROM messages "
-        "WHERE from_uid = ? AND push_pending = 1 ORDER BY id", (from_uid,)
+        "WHERE from_uid IS ? AND push_pending = 1 ORDER BY id", (from_uid,)
     ).fetchall()
     for r in rows:
         try:
@@ -7108,8 +7110,10 @@ def _retry_later(db, r):
     done = attempts >= PUSH_RETRIES
     db.execute("UPDATE messages SET push_attempts = ?, push_pending = ?, read_at = NULL WHERE id = ?",
                (attempts, 0 if done else 1, r["id"]))
-    if done:
-        _insert_message(
+    if done and r["from_uid"]:
+        # From Claustrum itself (no sender), and pushed too: a hookless sender has
+        # no prompt to read it on.
+        _queue_push(
             db, None, r["from_uid"], "info",
             f"Message #{r['id']} to {r['to_uid']} was not delivered: the recipient "
             f"has no prompt hook and pushing to it failed {PUSH_RETRIES} times. "
@@ -7191,7 +7195,7 @@ def _socket_wake(db, from_uid, to_uid, body):
 
 
 def _has_pending_push(db, uid):
-    return db.execute("SELECT 1 FROM messages WHERE from_uid = ? AND push_pending = 1 LIMIT 1",
+    return db.execute("SELECT 1 FROM messages WHERE from_uid IS ? AND push_pending = 1 LIMIT 1",
                       (uid,)).fetchone() is not None
 
 
