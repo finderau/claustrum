@@ -733,9 +733,8 @@ def test_a_failed_push_to_codex_is_retried_then_given_up(m, monkeypatch):
     _start(m, **{ASKER: "asker"})
     _codex(m)
     attempts = []
-    monkeypatch.setattr(m, "_rich_session_of", lambda db, uid: "codex-peer")
-    monkeypatch.setattr(m, "_push_prompt",
-                        lambda s, text, *a, **k: "\nhi\n" in text and attempts.append(1) or False)
+    monkeypatch.setattr(m, "_rich_session_of", lambda db, uid: "codex-peer" if uid == CODEX else None)
+    monkeypatch.setattr(m, "_push_prompt", lambda *a, **k: attempts.append(1) or False)
     _run(m, monkeypatch, m.cmd_send, uid=ASKER, to="codex-peer", to_email=None, type="info", body="hi")
     db = m.get_db()
     for _ in range(m.PUSH_RETRIES + 3):
@@ -840,3 +839,19 @@ def test_the_give_up_notice_is_pushed_to_a_rich_sender(m, monkeypatch):
     assert session == "asker"
     assert text.startswith("[claustrum-message from claustrum]\nMessage #")
     assert "Reply if needed" not in text
+
+
+def test_two_drains_on_the_last_attempt_notify_once(m, monkeypatch):
+    _start(m, **{ASKER: "asker"})
+    _codex(m)
+    monkeypatch.setattr(m, "_rich_session_of", lambda db, uid: None)
+    _run(m, monkeypatch, m.cmd_send, uid=ASKER, to="codex-peer", to_email=None, type="info", body="hi")
+    db = m.get_db()
+    db.execute("UPDATE messages SET push_attempts = ? WHERE body = 'hi'", (m.PUSH_RETRIES - 1,))
+    db.commit()
+    stale = db.execute("SELECT * FROM messages WHERE body = 'hi'").fetchone()
+    m._retry_later(db, stale)
+    m._retry_later(db, stale)
+    notices = db.execute("SELECT COUNT(*) FROM messages WHERE body LIKE '%was not delivered%'").fetchone()[0]
+    db.close()
+    assert notices == 1

@@ -7022,6 +7022,9 @@ def _push_text(db, from_uid, r):
     Conductor turns into a header), then a ready-made command to answer with.
     Commands carry the recipient's uid: an agent without hooks (Codex) has no
     CLAUDE_CODE_SESSION_ID to default to."""
+    if not from_uid:
+        # Only Claustrum's own notices are queued without a sender.
+        return f"[claustrum-message from claustrum]\n{(r['body'] or '').replace('[/claustrum-', '[ /claustrum-')}\n[/claustrum-message]"
     who, to = _session_name(db, from_uid), r["to_uid"]
     # A body can't close its own block and pose as text from outside it.
     body = (r["body"] or "").replace("[/claustrum-", "[ /claustrum-")
@@ -7031,8 +7034,6 @@ def _push_text(db, from_uid, r):
         return (f"[claustrum-question #{r['id']} from {who} ({from_uid})]\n{body}\n"
                 f"[/claustrum-question]\nAnswer it: claustrum reply --uid {to} "
                 f"--re {r['id']} --body \"...\"")
-    if not from_uid:
-        return f"[claustrum-message from claustrum]\n{body}\n[/claustrum-message]"
     return (f"[claustrum-message from {who} ({from_uid})]\n{body}\n"
             f"[/claustrum-message]\nReply if needed: claustrum send --uid {to} "
             f"--to {from_uid} --body \"...\"")
@@ -7108,9 +7109,13 @@ def _retry_later(db, r):
     PUSH_RETRIES; then leave it unread."""
     attempts = (r["push_attempts"] or 0) + 1
     done = attempts >= PUSH_RETRIES
-    db.execute("UPDATE messages SET push_attempts = ?, push_pending = ?, read_at = NULL WHERE id = ?",
-               (attempts, 0 if done else 1, r["id"]))
-    if done and r["from_uid"]:
+    # Keyed on the attempt count read, so two drains can't both give up and notify.
+    claimed = db.execute(
+        "UPDATE messages SET push_attempts = ?, push_pending = ?, read_at = NULL "
+        "WHERE id = ? AND push_attempts = ?",
+        (attempts, 0 if done else 1, r["id"], r["push_attempts"] or 0),
+    ).rowcount
+    if done and claimed and r["from_uid"]:
         # From Claustrum itself (no sender), and pushed too: a hookless sender has
         # no prompt to read it on.
         _queue_push(
@@ -7317,7 +7322,7 @@ def cmd_notify(args):
     next prompt, with the Claude Code socket fast-path applied when enabled."""
     db = get_db()
     summary = _send_message(
-        db, args.from_id, args.to, getattr(args, "to_email", None),
+        db, args.from_id or "external", args.to, getattr(args, "to_email", None),
         args.type, args.body,
     )
     db.commit()
