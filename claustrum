@@ -2776,7 +2776,7 @@ def _self_rename_if_generic(task):
             ["tmux", "display-message", "-t", pane, "-p", "#{session_name}"],
             capture_output=True, text=True, timeout=2,
         )
-        name = (cur.stdout or "").strip()
+        name = (cur.stdout or "").rstrip("\n")
         if not name or not _is_generic_label(name):
             return None
         slug = _slug_from_task(task)
@@ -2857,7 +2857,7 @@ def _live_session_name(pane):
         )
     except Exception:
         return None
-    name = (cur.stdout or "").strip()
+    name = (cur.stdout or "").rstrip("\n")
     return name if cur.returncode == 0 and name else None
 
 

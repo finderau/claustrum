@@ -122,14 +122,14 @@ def _row():
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux is unavailable")
-@pytest.mark.parametrize("placeholder", ["✳ session01", "Terminal — #, screen}"])
+@pytest.mark.parametrize("placeholder", ["✳ session01", "Terminal — #, screen}", " session01 "])
 def test_automatic_rename_targets_the_intended_pane(monkeypatch, placeholder):
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="claustrum-test-") as socket_dir:
         socket = str(Path(socket_dir) / "socket")
         monkeypatch.setenv("TMUX", f"{socket},0,0")
 
         def tmux(*args):
-            return subprocess.check_output(["tmux", "-S", socket, *args], text=True).strip()
+            return subprocess.check_output(["tmux", "-S", socket, *args], text=True).rstrip("\n")
 
         pane = tmux("-f", "/dev/null", "new-session", "-dP", "-F", "#{pane_id}",
                     "-s", placeholder.replace("#", "##"))
