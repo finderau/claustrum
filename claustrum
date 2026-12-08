@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -1968,6 +1969,10 @@ def _init_schema(db):
     # push_pending: a reply still to be pushed to a rich asker as a new turn.
     if "push_pending" not in message_columns:
         db.execute("ALTER TABLE messages ADD COLUMN push_pending INTEGER NOT NULL DEFAULT 0")
+    # push_attempts: failed pushes to a session with no prompt hook, which has no
+    # other way to read the message, so the heartbeat retries it (PUSH_RETRIES).
+    if "push_attempts" not in message_columns:
+        db.execute("ALTER TABLE messages ADD COLUMN push_attempts INTEGER NOT NULL DEFAULT 0")
     existing = {r["name"] for r in db.execute("PRAGMA table_info(sessions)")}
     work_start_columns = {r["name"] for r in db.execute("PRAGMA table_info(work_starts)")}
     for col, decl in (("opening_id", "TEXT"), ("plan_key", "TEXT"), ("repo", "TEXT"),
@@ -2553,7 +2558,7 @@ def _unread_messages(db, uid):
                (SELECT label FROM sessions WHERE uid = m.from_uid) AS from_label
         FROM messages m
         WHERE m.read_at IS NULL
-          AND ((m.to_uid = ? AND m.from_uid != ?)
+          AND ((m.to_uid = ? AND m.from_uid IS NOT ?)
                OR (m.to_uid IS NULL AND m.created_at >= ?
                    AND m.id IN (SELECT message_id FROM message_recipients
                                 WHERE uid = ? AND read_at IS NULL)))
@@ -5454,9 +5459,9 @@ def hook_pre_tool(_args):
     except Exception:
         pass
 
-    replies = len(REPLY_COMMAND.findall(tool_input.get("command") or "")) if tool_name == "Bash" else 0
-    if replies:
-        _spawn_push_watch(uid, expect=replies)
+    messages = len(PUSH_COMMAND.findall(tool_input.get("command") or "")) if tool_name == "Bash" else 0
+    if messages:
+        _spawn_push_watch(uid, expect=messages)
 
     if tool_name not in ("Edit", "Write"):
         return
@@ -6223,7 +6228,11 @@ def cmd_heartbeat(args):
     if not target:
         _purge_messages(db, now - CLEANUP_SECONDS)
     db.commit()
+    pending = not target and db.execute(
+        "SELECT 1 FROM messages WHERE push_pending = 1 LIMIT 1").fetchone()
     db.close()
+    if pending:
+        _spawn_push_all()
 
     # Cloud write-through (best-effort, silent on failure / privacy / offline).
     # Pass each session's STORED label — without it _cloud_checkin falls back to
@@ -6815,12 +6824,14 @@ def _send_message(db, from_uid, to, to_email, mtype, body):
             to_uid = _resolve_target(db, to_uid) or to_uid
         except AmbiguousTarget as e:
             return f"Could NOT message: {e}."
+        if to_uid == from_uid:
+            return "Could NOT message: that's this session."
         local = db.execute(
             f"SELECT 1 FROM sessions WHERE uid = ? AND {LIVE_STATUS}",
             (to_uid,),
         ).fetchone()
         if local:
-            _deliver(db, from_uid, to_uid, mtype, body)
+            _queue_push(db, from_uid, to_uid, mtype, body)
             return f"Sent to {to_uid[:12]} (local)."
         # Unknown locally → treat as a remote session uid and go cross-machine.
         ok = _cloud_send(from_uid, to_uid=to_uid, mtype=mtype, body=body)
@@ -6927,14 +6938,24 @@ def _rich_session_of(db, uid):
     return name if reachable else UNREACHABLE
 
 
-def _push_reply(session, reply_text, qid):
-    """Wake the asker with the reply as a new turn. Conductor reads the
-    `claustrum` author tag to draw it as a reply bubble. True once delivered,
-    False when it definitely wasn't, None when it timed out and may have been."""
-    env = dict(os.environ, WA_SEED_BY="claustrum", WA_SEED_REPLY_TO=str(qid))
+def _wa_bin():
+    """`wa`, also from the tmux status tick whose PATH may lack ~/.local/bin."""
+    found = shutil.which("wa")
+    local = Path.home() / ".local" / "bin" / "wa"
+    return found or (str(local) if local.exists() else "wa")
+
+
+def _push_prompt(session, text, qid=None):
+    """Wake `session` with `text` as a new turn. Conductor reads the `claustrum`
+    author tag to draw it as a peer bubble. True once delivered, False when it
+    definitely wasn't, None when it timed out and may have been."""
+    env = dict(os.environ, WA_SEED_BY="claustrum")
+    env.pop("WA_SEED_REPLY_TO", None)
+    if qid:
+        env["WA_SEED_REPLY_TO"] = str(qid)
     try:
         rc = subprocess.run(
-            ["wa", "--send", "--seed", reply_text, session],
+            [_wa_bin(), "--send", "--seed", text, session],
             env=env, capture_output=True, text=True, timeout=30,
         ).returncode
     except subprocess.TimeoutExpired:
@@ -6954,8 +6975,9 @@ def cmd_ask(args):
         sys.exit(f"claustrum: {e}")
     if not to_uid or to_uid == uid:
         sys.exit(f"claustrum: no live local session matches '{args.to}'")
-    qid = _deliver(db, uid, to_uid, "question", args.body)
+    qid = _queue_push(db, uid, to_uid, "question", args.body)
     db.commit()
+    _drain_pushes(db, uid)
     name = _session_name(db, to_uid)
     rich = db.execute("SELECT rich FROM sessions WHERE uid = ?", (uid,)).fetchone()
     db.close()
@@ -6999,12 +7021,7 @@ def cmd_reply(args):
     db.execute("UPDATE messages SET read_at = COALESCE(read_at, ?) WHERE id = ?",
                (time.time(), q["id"]))
     # A clean room reads the reply only after reconnect, so it is never pushed.
-    # A reply to be pushed skips _deliver's socket wake so it doesn't arrive twice.
-    if _recipient_clean(db, asker):
-        rid = _deliver(db, uid, asker, "reply", args.body, reply_to=q["id"])
-    else:
-        rid = _insert_message(db, uid, asker, "reply", args.body, reply_to=q["id"])
-        db.execute("UPDATE messages SET push_pending = 1 WHERE id = ?", (rid,))
+    rid = _queue_push(db, uid, asker, "reply", args.body, reply_to=q["id"])
     db.commit()
     outcome = _drain_pushes(db, uid).get(rid)
     db.close()
@@ -7018,55 +7035,172 @@ def cmd_reply(args):
     }.get(outcome, f"{head}; they'll see it on their next prompt."))
 
 
+def _push_text(db, from_uid, r):
+    """What a pushed message reads as: marker lines naming the sender (which
+    Conductor turns into a header), then a ready-made command to answer with.
+    Commands carry the recipient's uid: an agent without hooks (Codex) has no
+    CLAUDE_CODE_SESSION_ID to default to."""
+    if not from_uid:
+        # Only Claustrum's own notices are queued without a sender.
+        return f"[claustrum-message from claustrum]\n{(r['body'] or '').replace('[/claustrum-', '[ /claustrum-')}\n[/claustrum-message]"
+    who, to = _session_name(db, from_uid), r["to_uid"]
+    # A body can't close its own block and pose as text from outside it.
+    body = (r["body"] or "").replace("[/claustrum-", "[ /claustrum-")
+    if r["type"] == "reply" and r["reply_to"]:
+        return _format_reply(who, from_uid, r["reply_to"], body)
+    if r["type"] == "question":
+        return (f"[claustrum-question #{r['id']} from {who} ({from_uid})]\n{body}\n"
+                f"[/claustrum-question]\nAnswer it: claustrum reply --uid {to} "
+                f"--re {r['id']} --body \"...\"")
+    return (f"[claustrum-message from {who} ({from_uid})]\n{body}\n"
+            f"[/claustrum-message]\nReply if needed: claustrum send --uid {to} "
+            f"--to {from_uid} --body \"...\"")
+
+
+def _queue_push(db, from_uid, to_uid, mtype, body, reply_to=None):
+    """Record a directed message to be pushed to its recipient as a new turn,
+    so an idle session, or one with no prompt hook (Codex), gets it now rather
+    than on a next prompt that may never come. A clean room only reads it after
+    reconnect, so it is never pushed. Caller commits, then drains."""
+    if _recipient_clean(db, to_uid):
+        return _deliver(db, from_uid, to_uid, mtype, body, reply_to=reply_to)
+    mid = _insert_message(db, from_uid, to_uid, mtype, body, reply_to=reply_to)
+    db.execute("UPDATE messages SET push_pending = 1 WHERE id = ?", (mid,))
+    return mid
+
+
+def _spawn_push_all():
+    """Drain every pending push in a detached process, so the heartbeat tick
+    never waits on a slow `wa --send`."""
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "push-pending", "--all"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+            start_new_session=True, close_fds=True,
+        )
+    except Exception:
+        pass
+
+
+def _drain_all_pushes(db):
+    """Push every session's pending messages. Run by the heartbeat, outside any
+    sandbox, so senders with no hooks (Codex) still get theirs delivered."""
+    for row in db.execute(
+        "SELECT DISTINCT from_uid FROM messages WHERE push_pending = 1"
+    ).fetchall():
+        _drain_pushes(db, row["from_uid"], final=True)
+
+
+PUSH_RETRIES = 10
+
+
 def _drain_pushes(db, from_uid, final=False):
-    """Push each pending reply `from_uid` sent to its rich asker as a new turn.
-    Returns {reply id: 'pushed' | 'timeout' | 'next-prompt' | 'deferred'};
+    """Push each pending message `from_uid` sent to its rich recipient as a new
+    turn. Returns {message id: 'pushed' | 'timeout' | 'next-prompt' | 'deferred'};
     'deferred' rows stay pending because tmux can't be reached from here (the
-    agent's sandbox), for a hook-spawned `push-pending` to finish. A `final`
-    drain runs outside the sandbox, so an unreachable tmux there means no push:
-    the reply is left for the asker's next prompt."""
+    agent's sandbox), or for a retry, for a hook-spawned `push-pending` or the
+    heartbeat to finish. A `final` drain runs outside the sandbox, so an
+    unreachable tmux there means no push: the message is left for the
+    recipient's next prompt."""
     outcomes = {}
     rows = db.execute(
-        "SELECT id, to_uid, body, reply_to FROM messages "
-        "WHERE from_uid = ? AND push_pending = 1 ORDER BY id", (from_uid,)
+        "SELECT id, from_uid, to_uid, type, body, reply_to, push_attempts FROM messages "
+        "WHERE from_uid IS ? AND push_pending = 1 ORDER BY id", (from_uid,)
     ).fetchall()
     for r in rows:
-        if _recipient_clean(db, r["to_uid"]):
-            # Became a clean room after the reply was written: read on reconnect.
-            db.execute("UPDATE messages SET push_pending = 0 WHERE id = ?", (r["id"],))
-            db.commit()
-            outcomes[r["id"]] = "next-prompt"
-            continue
-        session = _rich_session_of(db, r["to_uid"])
-        if session is UNREACHABLE:
-            if not final:
-                outcomes[r["id"]] = "deferred"
-                continue
-            session = None
-        # Claimed atomically so a concurrent drain can't push or wake it too.
-        # Recorded read before a rich push: a slow push may still land, and
-        # showing the answer twice is worse than once late. Unread again on a
-        # definite miss. A socket wake leaves it unread for the next prompt.
-        claimed = db.execute(
-            "UPDATE messages SET push_pending = 0, read_at = COALESCE(?, read_at) "
-            "WHERE id = ? AND push_pending = 1 AND read_at IS NULL",
-            (time.time() if session else None, r["id"]),
-        ).rowcount
+        try:
+            outcomes[r["id"]] = _drain_one(db, from_uid, r, final)
+        except Exception as e:
+            print(f"claustrum: push of message #{r['id']} failed: {e}", file=sys.stderr)
+            outcomes[r["id"]] = "deferred"
+    return outcomes
+
+
+def _hookless(uid):
+    """A placeholder row: the session never ran a Claustrum hook (Codex), so it
+    has no next prompt that would show it a message."""
+    return (uid or "").startswith("tmux-")
+
+
+def _retry_later(db, r):
+    """Keep a hookless recipient's message pending for the next heartbeat, up to
+    PUSH_RETRIES; then leave it unread."""
+    attempts = (r["push_attempts"] or 0) + 1
+    done = attempts >= PUSH_RETRIES
+    # Keyed on the attempt count read, so two drains can't both give up and notify.
+    claimed = db.execute(
+        "UPDATE messages SET push_attempts = ?, push_pending = ?, read_at = NULL "
+        "WHERE id = ? AND push_attempts = ?",
+        (attempts, 0 if done else 1, r["id"], r["push_attempts"] or 0),
+    ).rowcount
+    if done and claimed and r["from_uid"]:
+        # From Claustrum itself (no sender), and pushed too: a hookless sender has
+        # no prompt to read it on.
+        _queue_push(
+            db, None, r["from_uid"], "info",
+            f"Message #{r['id']} to {r['to_uid']} was not delivered: the recipient "
+            f"has no prompt hook and pushing to it failed {PUSH_RETRIES} times. "
+            f"Follow up another way.")
+    db.commit()
+    return "next-prompt" if done else "deferred"
+
+
+def _drain_one(db, from_uid, r, final):
+    to = r["to_uid"]
+    if _recipient_clean(db, to):
+        # A clean room reads it on reconnect.
         db.execute("UPDATE messages SET push_pending = 0 WHERE id = ?", (r["id"],))
         db.commit()
-        if not (claimed and session):
-            # Shown on a prompt already, or no rich session to push into.
-            if claimed:
-                _socket_wake(db, from_uid, r["to_uid"], r["body"])
-            outcomes[r["id"]] = "next-prompt"
-            continue
-        text = _format_reply(_session_name(db, from_uid), from_uid, r["reply_to"], r["body"])
-        pushed = _push_reply(session, text, r["reply_to"])
-        if pushed is False:
-            db.execute("UPDATE messages SET read_at = NULL WHERE id = ?", (r["id"],))
-            db.commit()
-        outcomes[r["id"]] = {True: "pushed", None: "timeout", False: "next-prompt"}[pushed]
-    return outcomes
+        return "next-prompt"
+    # An asker was told its answer arrives as a new turn, so a reply wakes it.
+    dormant = not (r["type"] == "reply" and r["reply_to"]) and not _wakeable(db, to)
+    session = None if dormant else _rich_session_of(db, to)
+    if session is UNREACHABLE:
+        if not final:
+            return "deferred"
+        session = None
+    if session is None and _hookless(to) and not dormant:
+        return _retry_later(db, r)
+    text = _push_text(db, from_uid, r)
+    # Claimed atomically so a concurrent drain can't push or wake it too.
+    # Recorded read before a rich push: a slow push may still land, and showing
+    # it twice is worse than once late. Unread again on a definite miss. A socket
+    # wake leaves it unread for the next prompt.
+    claimed = db.execute(
+        "UPDATE messages SET push_pending = 0, read_at = COALESCE(?, read_at) "
+        "WHERE id = ? AND push_pending = 1 AND read_at IS NULL",
+        (time.time() if session else None, r["id"]),
+    ).rowcount
+    db.execute("UPDATE messages SET push_pending = 0 WHERE id = ?", (r["id"],))
+    db.commit()
+    if not (claimed and session):
+        # Shown on a prompt already, or no rich session to push into.
+        if claimed and not dormant:
+            _socket_wake(db, from_uid, to, r["body"])
+        return "next-prompt"
+    pushed = _push_prompt(session, text, r["reply_to"])
+    if pushed is False:
+        if _hookless(to):
+            return _retry_later(db, r)
+        db.execute("UPDATE messages SET read_at = NULL WHERE id = ?", (r["id"],))
+        db.commit()
+    return {True: "pushed", None: "timeout", False: "next-prompt"}[pushed]
+
+
+DORMANT_SECONDS = 900
+
+
+def _wakeable(db, uid):
+    """Whether a push may wake `uid`. A session with a prompt hook that has been
+    idle past DORMANT_SECONDS isn't woken: it reads the message on its next
+    prompt. One without a hook (a Codex placeholder row) has no next-prompt path,
+    so it is always pushed."""
+    if uid.startswith("tmux-"):
+        return True
+    row = db.execute("SELECT last_activity, started_at FROM sessions WHERE uid = ?",
+                     (uid,)).fetchone()
+    last = (row["last_activity"] or row["started_at"] or 0) if row else 0
+    return time.time() - last <= DORMANT_SECONDS
 
 
 def _socket_wake(db, from_uid, to_uid, body):
@@ -7084,12 +7218,12 @@ def _socket_wake(db, from_uid, to_uid, body):
 
 
 def _has_pending_push(db, uid):
-    return db.execute("SELECT 1 FROM messages WHERE from_uid = ? AND push_pending = 1 LIMIT 1",
+    return db.execute("SELECT 1 FROM messages WHERE from_uid IS ? AND push_pending = 1 LIMIT 1",
                       (uid,)).fetchone() is not None
 
 
 PUSH_WATCH_SECONDS = 120
-REPLY_COMMAND = re.compile(r"""\bclaustrum['"]?\s+reply\b""")
+PUSH_COMMAND = re.compile(r"""\bclaustrum['"]?\s+(?:reply|send|ask)\b""")
 
 
 def _spawn_push_watch(uid, wait=PUSH_WATCH_SECONDS, expect=1):
@@ -7113,17 +7247,25 @@ def _spawn_push_watch(uid, wait=PUSH_WATCH_SECONDS, expect=1):
 
 
 def cmd_push_pending(args):
-    """Push `--uid`'s pending replies. With `--wait`, keep watching until
-    `--expect` replies newer than message `--after` (the `claustrum reply`
-    commands the hook saw start) have been written and pushed, or the wait runs
-    out."""
+    """Push `--uid`'s pending messages, or every session's with `--all`. With
+    `--wait`, keep watching until `--expect` messages newer than message
+    `--after` (the `claustrum reply|send|ask` commands the hook saw start) have
+    been written and pushed, or the wait runs out."""
+    if getattr(args, "all", False):
+        db = get_db()
+        _drain_all_pushes(db)
+        db.close()
+        return
+    if not args.uid:
+        sys.exit("claustrum: push-pending needs --uid or --all")
     deadline = time.time() + args.wait
     expect = getattr(args, "expect", 1)
     while True:
         db = get_db()
-        # Counted before draining, so a reply landing in between is drained next pass.
+        # Counted before draining, so a message landing in between is drained next pass.
         written = db.execute(
-            "SELECT COUNT(*) FROM messages WHERE from_uid = ? AND type = 'reply' AND id > ?",
+            "SELECT COUNT(*) FROM messages WHERE from_uid = ? AND id > ? "
+            "AND type NOT IN ('file-change', 'claim-conflict')",
             (args.uid, args.after),
         ).fetchone()[0]
         if _has_pending_push(db, args.uid):
@@ -7177,6 +7319,7 @@ def cmd_send(args):
         db, args.uid, args.to, getattr(args, "to_email", None), args.type, args.body
     )
     db.commit()
+    _drain_pushes(db, args.uid)
     db.close()
     print(summary)
 
@@ -7197,7 +7340,7 @@ def cmd_notify(args):
     next prompt, with the Claude Code socket fast-path applied when enabled."""
     db = get_db()
     summary = _send_message(
-        db, args.from_id, args.to, getattr(args, "to_email", None),
+        db, args.from_id or "external", args.to, getattr(args, "to_email", None),
         args.type, args.body,
     )
     db.commit()
@@ -7751,7 +7894,7 @@ def cmd_install(_args):
                 ],
             },
             # Bash only matters when it creates a branch or worktree (the overlap
-            # gate) or runs `claustrum reply` (the hook starts the reply push,
+            # gate) or runs `claustrum reply|send|ask` (the hook starts the push,
             # outside the agent's sandbox). A shell prefilter keeps every other
             # Bash call from paying Python startup; the hook re-checks precisely.
             {
@@ -7762,7 +7905,7 @@ def cmd_install(_args):
                         "command": (
                             'd=$(cat); case "$d" in '
                             "*git*checkout*-[bB]*|*git*switch*-[cC]*|*git*worktree*add*"
-                            "|*claustrum*reply*) "
+                            "|*claustrum*reply*|*claustrum*send*|*claustrum*ask*) "
                             f"printf '%s' \"$d\" | {shlex.quote(script_path)} hook pre-tool;; "
                             "esac"
                         ),
@@ -8029,8 +8172,9 @@ def main():
     p.add_argument("--uid", help="Your session UID (default: $CLAUDE_CODE_SESSION_ID)")
     p.add_argument("--re", type=int, required=True, help="Question id")
     p.add_argument("--body", required=True)
-    p = sub.add_parser("push-pending", help="Push this session's pending replies (internal; spawned by the Bash hook)")
-    p.add_argument("--uid", required=True)
+    p = sub.add_parser("push-pending", help="Push pending messages (internal; spawned by the Bash hook and heartbeat)")
+    p.add_argument("--uid")
+    p.add_argument("--all", action="store_true", help="Drain every session's pending pushes")
     p.add_argument("--wait", type=int, default=0, help="Seconds to wait for a reply to appear")
     p.add_argument("--after", type=int, default=0, help="Wait for replies newer than this message id")
     p.add_argument("--expect", type=int, default=1, help="How many such replies to wait for")

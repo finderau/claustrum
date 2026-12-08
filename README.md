@@ -228,6 +228,19 @@ claustrum send --uid <your-id> --to <their-id> --body "don't touch middleware.ts
 # on seeing `claustrum reply`, starts a detached `claustrum push-pending` that
 # pushes each reply in that command once it's written. A watcher that dies is
 # restarted by the answerer's next prompt.
+#
+# Every directed `send`, `ask` and `reply` to a local rich session is pushed the
+# same way, as a new turn marked `[claustrum-message …]` / `[claustrum-question
+# #N …]` / `[claustrum-reply #N …]`; messages and questions carry a ready-made
+# command to answer. So an idle session, or one with no prompt hook at all
+# (Codex), usually gets it now (best-effort). Pushes
+# the sender's sandbox couldn't make are delivered by the heartbeat (the tmux
+# status tick, every ~60s). After 10 failed pushes to a hookless recipient the
+# heartbeat gives up and tells the sender the message wasn't delivered. A session
+# with a prompt hook that has been idle for over 15 minutes isn't woken by
+# messages or questions (a reply to its own question still wakes it); it reads
+# the message on its next prompt.
+# Broadcasts are never pushed.
 claustrum ask --to api-tests --body "which port does the stub server use?"
 claustrum reply --re 42 --body "3001"
 claustrum wait --re 42 --timeout 1800
