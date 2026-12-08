@@ -224,7 +224,7 @@ def test_a_timed_out_push_is_not_shown_again(pair, monkeypatch):
     monkeypatch.setattr(pair, "_push_prompt", lambda *a: None)
     qid, _ = _ask(pair, monkeypatch)
     out = _run(pair, monkeypatch, pair.cmd_reply, uid=ANSWERER, re=qid, body="3001")
-    assert "may not have arrived" in out and f"claustrum send --to {ASKER}" in out
+    assert "may not have arrived" in out and f"claustrum send --uid {ANSWERER} --to {ASKER}" in out
     assert "claustrum-reply" not in _prompt(pair, monkeypatch, ASKER)
 
 
@@ -855,3 +855,41 @@ def test_two_drains_on_the_last_attempt_notify_once(m, monkeypatch):
     notices = db.execute("SELECT COUNT(*) FROM messages WHERE body LIKE '%was not delivered%'").fetchone()[0]
     db.close()
     assert notices == 1
+
+
+SPACED = "tmux-Joe Mac Max-%1273-98274"
+
+
+def test_answer_commands_quote_a_uid_with_spaces(m, monkeypatch):
+    _start(m, **{ASKER: "asker"})
+    db = m.get_db()
+    db.execute("INSERT INTO sessions (uid, label, status, last_seen, started_at, last_activity) "
+               "VALUES (?, 'codex-peer', 'active', 0, 0, 0)", (SPACED,))
+    db.commit()
+    db.close()
+    pushed = _pushes(m, monkeypatch, {SPACED: "codex-peer"})
+    _run(m, monkeypatch, m.cmd_ask, uid=ASKER, to="codex-peer", body="q?")
+    assert f"claustrum reply --uid '{SPACED}' --re" in pushed[0][1]
+    pushed.clear()
+    monkeypatch.setattr(m, "_rich_session_of", lambda db, uid: "asker" if uid == ASKER else None)
+    db = m.get_db()
+    m._send_message(db, SPACED, ASKER, None, "info", "hi")
+    db.commit()
+    m._drain_pushes(db, SPACED)
+    db.close()
+    assert f"--to '{SPACED}' --body" in pushed[0][1]
+    assert m._format_reply("codex-peer", SPACED, 5, "x").startswith(f"[claustrum-reply #5 from codex-peer ('{SPACED}')]")
+
+
+def test_an_unknown_name_says_so_instead_of_blaming_the_cloud(pair, monkeypatch):
+    clouded = []
+    monkeypatch.setattr(pair, "_cloud_send", lambda *a, **k: clouded.append(a))
+    db = pair.get_db()
+    out = pair._send_message(db, ASKER, "renamed-session", None, "info", "hi")
+    assert "no live session named 'renamed-session'" in out and clouded == []
+    out = pair._send_message(db, ASKER, "cccccccc-1111-2222-3333-444444444444", None, "info", "hi")
+    assert "Could NOT message cccccccc-111: not a local session" in out and len(clouded) == 1
+    assert "full uid" in pair._send_message(db, ASKER, "cccccccc-111", None, "info", "hi")
+    assert "no live session named 'tmux-old'" in pair._send_message(db, ASKER, "tmux-old", None, "info", "hi")
+    db.close()
+    assert len(clouded) == 1

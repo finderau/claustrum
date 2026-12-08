@@ -5004,12 +5004,12 @@ def _message_lines(uid, m):
     if m["type"] == "question" and m["to_uid"] == uid:
         return [
             f"  \u2022 [question #{m['id']}] {who}: {m['body']}",
-            f"    \u21b3 ANSWER IT (tell the user too): claustrum reply --uid {uid} "
+            f"    \u21b3 ANSWER IT (tell the user too): claustrum reply --uid {_q(uid)} "
             f"--re {m['id']} --body \"...\"",
         ]
     lines = [f"  \u2022 [{m['type']}] {who}: {m['body']}"]
     if sender and m["to_uid"] is not None:
-        lines.append(f"    \u21b3 reply: claustrum send --uid {uid} --to {sender} --body \"...\"")
+        lines.append(f"    \u21b3 reply: claustrum send --uid {_q(uid)} --to {_q(sender)} --body \"...\"")
     return lines
 
 
@@ -5428,8 +5428,8 @@ def hook_prompt(_args):
         # the recipient can respond without knowing the sender's session uid.
         for email in dict.fromkeys(repliable):  # de-dup, preserve order
             parts.append(
-                f"    ↳ reply: claustrum send --uid {uid} "
-                f"--to-email {email} --body \"...\""
+                f"    ↳ reply: claustrum send --uid {_q(uid)} "
+                f"--to-email {_q(email)} --body \"...\""
             )
 
     if classify_lines:
@@ -5501,7 +5501,7 @@ def hook_pre_tool(_args):
             f"Claustrum: {filepath} is claimed by session "
             f"{conflict['uid'][:12]}{task_info}. "
             f"Coordinate before editing. Use: "
-            f"claustrum send --uid <your-uid> --to {conflict['uid']} "
+            f"claustrum send --uid <your-uid> --to {_q(conflict['uid'])} "
             f'--body "requesting access to {os.path.basename(filepath)}"',
             file=sys.stderr,
         )
@@ -6793,6 +6793,16 @@ def _recipient_clean(db, uid):
     return bool(row and row["clean_seed"])
 
 
+UID_SHAPE = re.compile(r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|tmux-.+-%\d+-\d+)$", re.I)
+UID_PREFIX = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]*)*$", re.I)
+
+
+def _looks_like_uid(target):
+    """A full session uid (or tmux- placeholder), which may belong to another
+    machine; anything else is a name that only resolves locally."""
+    return bool(UID_SHAPE.match(target or ""))
+
+
 def _send_message(db, from_uid, to, to_email, mtype, body):
     """Route a user/external message to the right transport(s), so the same
     command works within a machine AND across people:
@@ -6833,6 +6843,12 @@ def _send_message(db, from_uid, to, to_email, mtype, body):
         if local:
             _queue_push(db, from_uid, to_uid, mtype, body)
             return f"Sent to {to_uid[:12]} (local)."
+        if not _looks_like_uid(to_uid):
+            if UID_PREFIX.match(to_uid):
+                return (f"Could NOT message {to_uid!r}: no local session has that uid "
+                        "prefix, and a remote session needs its full uid.")
+            return (f"Could NOT message: no live session named {to_uid!r}. "
+                    "Check `claustrum status` for its current name or uid.")
         # Unknown locally → treat as a remote session uid and go cross-machine.
         ok = _cloud_send(from_uid, to_uid=to_uid, mtype=mtype, body=body)
         if ok is not None:
@@ -6889,7 +6905,7 @@ def _format_reply(who, uid, qid, body):
     """The one rendering of an answered question, shared by the prompt hook,
     `wait` and the pushed turn, so the asker always reads the same shape. The
     full uid lets the asker follow up with `send --to`."""
-    return f"[{REPLY_MARKER} #{qid} from {who} ({uid})]\n{body}\n[/{REPLY_MARKER}]"
+    return f"[{REPLY_MARKER} #{qid} from {who} ({_q(uid)})]\n{body}\n[/{REPLY_MARKER}]"
 
 
 def _own_uid(args):
@@ -6900,6 +6916,7 @@ def _own_uid(args):
 
 
 UNREACHABLE = object()
+_q = shlex.quote
 
 
 def _pane_rich_name(pane):
@@ -6986,7 +7003,7 @@ def cmd_ask(args):
         print("The answer arrives as a new turn in this session; carry on, don't wait.")
     else:
         print("Wait for it in the BACKGROUND so this turn isn't blocked: "
-              f"claustrum wait --uid {uid} --re {qid}")
+              f"claustrum wait --uid {_q(uid)} --re {qid}")
 
 
 def cmd_reply(args):
@@ -7016,7 +7033,7 @@ def cmd_reply(args):
     if db.execute("SELECT 1 FROM messages WHERE reply_to = ?", (q["id"],)).fetchone():
         db.rollback()
         sys.exit(f"claustrum: question #{args.re} is already answered; "
-                 f"follow up with `claustrum send --to {asker}`")
+                 f"follow up with `claustrum send --uid {_q(uid)} --to {_q(asker)}`")
     # Answered means read, so cleanup expires the question with its answer.
     db.execute("UPDATE messages SET read_at = COALESCE(read_at, ?) WHERE id = ?",
                (time.time(), q["id"]))
@@ -7029,7 +7046,7 @@ def cmd_reply(args):
     print({
         "pushed": f"{head}; delivered as a new turn.",
         "timeout": f"{head}, but the push timed out and may not have arrived. If they "
-                   f"don't pick it up, follow up with `claustrum send --to {asker}`.",
+                   f"don't pick it up, follow up with `claustrum send --uid {_q(uid)} --to {_q(asker)}`.",
         "deferred": f"{head}; it should reach them as a new turn shortly, and if not, "
                     "on their next prompt.",
     }.get(outcome, f"{head}; they'll see it on their next prompt."))
@@ -7050,11 +7067,11 @@ def _push_text(db, from_uid, r):
         return _format_reply(who, from_uid, r["reply_to"], body)
     if r["type"] == "question":
         return (f"[claustrum-question #{r['id']} from {who} ({from_uid})]\n{body}\n"
-                f"[/claustrum-question]\nAnswer it: claustrum reply --uid {to} "
+                f"[/claustrum-question]\nAnswer it: claustrum reply --uid {_q(to)} "
                 f"--re {r['id']} --body \"...\"")
     return (f"[claustrum-message from {who} ({from_uid})]\n{body}\n"
-            f"[/claustrum-message]\nReply if needed: claustrum send --uid {to} "
-            f"--to {from_uid} --body \"...\"")
+            f"[/claustrum-message]\nReply if needed: claustrum send --uid {_q(to)} "
+            f"--to {_q(from_uid)} --body \"...\"")
 
 
 def _queue_push(db, from_uid, to_uid, mtype, body, reply_to=None):
