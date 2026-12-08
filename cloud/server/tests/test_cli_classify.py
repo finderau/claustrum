@@ -1123,6 +1123,8 @@ def test_classification_survives_process_exit_and_same_uid_resume(monkeypatch, t
         cli._ensure_session(db, uid)
         cli._set_local_topic(db, uid, "clean-rooms", cli.CLASSIFY_SKILL_CONF,
                              domain="conductor", lock=True)
+        classified_at = db.execute("SELECT classified_at FROM sessions WHERE uid = ?", (uid,)).fetchone()[0]
+        assert now <= classified_at <= cli.time.time()
         db.execute("UPDATE sessions SET last_seen = ? WHERE uid = ?",
                    (now - cli.CLEANUP_SECONDS - 1, uid))
         assert cli._reap_dead(db, now) == [uid]
@@ -1134,9 +1136,9 @@ def test_classification_survives_process_exit_and_same_uid_resume(monkeypatch, t
     monkeypatch.setattr(cli.os, "getppid", lambda: 20)
     with cli.get_db() as db:
         cli._ensure_session(db, uid)
-        row = db.execute("SELECT status, domain, topic, classify_locked FROM sessions "
+        row = db.execute("SELECT status, domain, topic, classify_locked, classified_at FROM sessions "
                          "WHERE uid = ?", (uid,)).fetchone()
-        assert tuple(row) == ("active", "conductor", "clean-rooms", 1)
+        assert tuple(row) == ("active", "conductor", "clean-rooms", 1, classified_at)
 
     assert cli.run_classification_skill(uid) == (None, None)
 
