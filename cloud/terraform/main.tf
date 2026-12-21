@@ -643,6 +643,7 @@ resource "google_compute_backend_service" "claustrum" {
   protocol              = "HTTPS"
   timeout_sec           = 30
   load_balancing_scheme = "EXTERNAL_MANAGED"
+  edge_security_policy  = one(google_compute_security_policy.claustrum_edge[*].self_link)
   # port_name intentionally omitted — Serverless NEGs (Cloud Run) reject it
   # with "Port name is not supported for a backend service with Serverless
   # network endpoint groups".
