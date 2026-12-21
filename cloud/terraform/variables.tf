@@ -80,6 +80,20 @@ variable "iap_members" {
   default     = ["domain:finder.com"]
 }
 
+variable "edge_allowed_source_cidrs" {
+  description = "Trusted public IPv4/IPv6 CIDRs for the Cloud Armor edge allowlist preview. An empty set disables the policy."
+  type        = set(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for cidr in var.edge_allowed_source_cidrs :
+      can(cidrhost(cidr, 0)) && try(tonumber(split("/", cidr)[1]) > 0, false)
+    ])
+    error_message = "Use valid IPv4 or IPv6 CIDRs with a nonzero prefix length."
+  }
+}
+
 variable "vpc_egress_subnetwork" {
   description = <<-EOT
     Self-link or short name of the subnetwork to use for Cloud Run Direct VPC egress.

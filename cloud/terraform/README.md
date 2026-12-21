@@ -12,6 +12,7 @@ coordination server on GCP behind IAP.
 | Serverless NEG | LB target for Cloud Run |
 | External HTTPS LB + managed SSL | Custom domain with Google-managed cert |
 | Identity-Aware Proxy | Enforces `@finder.com` (or your principals) at the LB |
+| Cloud Armor edge allowlist preview | Optional. Logs requests from outside trusted networks before IAP |
 | Secret Manager (×2) | DB password + composed DB URL for Cloud Run |
 | Service account + IAM | Cloud SQL Client, Secret Accessor, log/metric writer |
 | Cloud Run Job `-migrate` | Applies pending SQL migrations (`app.migrate`) |
@@ -72,6 +73,26 @@ iap_oauth_client_id     = "<from GCP Console>"
 iap_oauth_client_secret = "<from GCP Console>"
 iap_members             = ["domain:example.com"]
 ```
+
+## Preview a Cloud Armor edge allowlist
+
+Set `edge_allowed_source_cidrs` in the environment's untracked variable file
+with the public egress CIDRs for the office and VPN. An empty list leaves the
+policy detached. The edge policy allows the configured ranges, logs other
+requests with a preview deny rule, and passes all traffic through to IAP.
+
+Start in staging. Run `terraform plan -var-file=staging.tfvars` and review the
+edge policy creation and the backend attachment. Apply the reviewed plan, then
+check that sign-in, clients and the scheduled maintenance jobs still work.
+Look for requests that would be denied in load-balancer request logs using
+`jsonPayload.previewEdgeSecurityPolicy.name="claustrum-staging-edge-allowlist"`.
+Check the effects on office and VPN users, remote clients and authenticated
+Cloud Scheduler calls to `/jobs/*` before considering enforcement in a separate
+change. Use the same plan and verification in the production workspace for a
+production preview.
+
+To roll back the preview, set `edge_allowed_source_cidrs = []` in that
+environment and review the Terraform plan for policy detachment and removal.
 
 ## Pre-requisites the terraform does NOT create
 
