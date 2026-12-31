@@ -3064,7 +3064,9 @@ def _orchestrator_of_base(base):
     if not base:
         return None
     try:
-        fd = os.open(f"{base}.orchestrator-mcp.json", os.O_RDONLY | os.O_NOFOLLOW)
+        # Non-blocking, so a FIFO is refused below instead of stalling the hook.
+        fd = os.open(f"{base}.orchestrator-mcp.json",
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, encoding="utf-8") as f:
             info = os.fstat(f.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
@@ -3127,11 +3129,15 @@ def _retire_orchestrator_predecessors(db, uid, inherit_classification=True):
              # Without a pid, only sharing the pane shows an active row was replaced.
              and not (r["status"] == "active" and not r["pid"]
                       and r["tmux_pane"] != me["tmux_pane"])]
-    carried = [r for r in preds if me["private"] or not r["private"]]
     if inherit_classification:
-        for r in carried:
+        carried = []
+        for r in preds:
+            # An explicit clear ends what the topic and task may reach back to.
             if (r["end_reason"] or "") == "clear":
                 break
+            if me["private"] or not r["private"]:
+                carried.append(r)
+        for r in carried:
             if r["domain"] or r["topic"]:
                 # Codex only ever has placeholder rows, so between two of them the pick stands.
                 _fill_classification(db, uid, r, guessed=r["uid"].startswith("tmux-")

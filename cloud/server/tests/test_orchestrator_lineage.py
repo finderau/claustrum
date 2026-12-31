@@ -336,6 +336,19 @@ def test_private_conversation_does_not_leak_into_a_public_one(w, monkeypatch):
     assert not w.row(NEW)["topic"] and not w.row(NEW)["task"]
 
 
+def test_nothing_is_carried_from_before_a_clear(w):
+    w.orchestrator()
+    w.process(100)
+    w.start(OLD)
+    w.classify(OLD)
+    w.sql("UPDATE sessions SET status = 'done', task = 'before the clear', last_seen = 1 WHERE uid = ?", OLD)
+    w.sql("INSERT INTO sessions (uid, status, last_seen, started_at, host, orchestrator_id, end_reason, "
+          "task) VALUES (?, 'done', 2, 2, 'h', ?, 'clear', 'cleared')", THIRD, RECORD)
+    w.process(200, label="renamed", replaces=100)
+    w.start(NEW)
+    assert not w.row(NEW)["topic"] and not w.row(NEW)["task"]
+
+
 def test_config_is_trusted_only_when_private_and_naming_its_base(w, tmp_path):
     path = w.orchestrator()
     base = w.bases[PANE]
@@ -347,8 +360,17 @@ def test_config_is_trusted_only_when_private_and_naming_its_base(w, tmp_path):
     copy.write_text(path.read_text())
     copy.chmod(0o600)
     assert w.m._orchestrator_of_base(str(tmp_path / "copy")) is None
-    os.symlink(path, tmp_path / "link.orchestrator-mcp.json")
-    assert w.m._orchestrator_of_base(str(tmp_path / "link")) is None
+    link = str(tmp_path / "link")
+    target = tmp_path / "target.json"
+    target.write_text(path.read_text().replace(base, link))
+    target.chmod(0o600)
+    os.symlink(target, f"{link}.orchestrator-mcp.json")
+    assert w.m._orchestrator_of_base(link) is None
+    os.unlink(f"{link}.orchestrator-mcp.json")
+    os.rename(target, f"{link}.orchestrator-mcp.json")
+    assert w.m._orchestrator_of_base(link) == RECORD, "only the symlink was refused"
+    os.mkfifo(tmp_path / "fifo.orchestrator-mcp.json", 0o600)
+    assert w.m._orchestrator_of_base(str(tmp_path / "fifo")) is None
     path.write_text("not json")
     assert w.m._orchestrator_of_base(base) is None
     assert w.m._orchestrator_of_base(None) is None
