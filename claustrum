@@ -33,6 +33,7 @@ import shlex
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -2098,6 +2099,10 @@ def _init_schema(db):
         # private_explicit: privacy set by a checkin (--private or CLAUSTRUM_PRIVATE), as
         # opposed to a heartbeat's fail-closed guess. The heartbeat never releases it.
         ("private_explicit", "INTEGER NOT NULL DEFAULT 0"),
+        # orchestrator_id: the Conductor Orchestrator record this conversation serves.
+        # A rollover starts a new conversation (new uid, new row) for the same record,
+        # so this links the rows of one Orchestrator. NULL for every other session.
+        ("orchestrator_id", "TEXT"),
     ):
         if col not in existing:
             db.execute(f"ALTER TABLE sessions ADD COLUMN {col} {decl}")
@@ -3016,25 +3021,7 @@ def _retire_pane_predecessors(db, uid, host, boot, pane, inherit_classification=
                     keep = p
                     break
         if keep:
-            p_locked = keep["classify_locked"] if "classify_locked" in keep.keys() else 1
-            p_conf = keep["topic_confidence"]
-            # A placeholder's pick came from a label-only guess; leave the real
-            # session free to reclassify from its transcript.
-            if keep["uid"].startswith("tmux-"):
-                if not p_locked:
-                    p_conf = min(p_conf or 0, CLASSIFY_LABEL_ONLY_CONF)
-                p_locked = 0
-            db.execute(
-                "UPDATE sessions SET "
-                "domain = CASE WHEN COALESCE(domain, '') = '' THEN ? ELSE domain END, "
-                "topic = CASE WHEN COALESCE(topic, '') = '' THEN ? ELSE topic END, "
-                "topic_confidence = CASE WHEN topic_confidence IS NULL THEN ? "
-                "ELSE topic_confidence END, "
-                "classify_locked = CASE WHEN classify_locked IS NULL OR classify_locked = 0 THEN ? "
-                "ELSE classify_locked END "
-                "WHERE uid = ?",
-                (keep["domain"], keep["topic"], p_conf, p_locked, uid),
-            )
+            _fill_classification(db, uid, keep, guessed=keep["uid"].startswith("tmux-"))
     for p in preds:
         db.execute("UPDATE sessions SET status = 'superseded' WHERE uid = ?", (p["uid"],))
         db.execute("DELETE FROM claims WHERE uid = ?", (p["uid"],))
@@ -3046,6 +3033,179 @@ def _retire_pane_predecessors(db, uid, host, boot, pane, inherit_classification=
         (pane, host, boot, uid),
     )]
     _hand_off_broadcasts(db, uid, [p["uid"] for p in preds] + reaped)
+
+
+def _fill_classification(db, uid, pred, guessed):
+    """Fill only the classification fields `uid` still lacks from `pred`. A `guessed`
+    pick (a placeholder's, made from its label alone) stays unlocked, so the session is
+    free to reclassify from its transcript. Caller commits."""
+    locked, confidence = pred["classify_locked"], pred["topic_confidence"]
+    if guessed:
+        if not locked:
+            confidence = min(confidence or 0, CLASSIFY_LABEL_ONLY_CONF)
+        locked = 0
+    db.execute(
+        "UPDATE sessions SET "
+        "domain = CASE WHEN COALESCE(domain, '') = '' THEN ? ELSE domain END, "
+        "topic = CASE WHEN COALESCE(topic, '') = '' THEN ? ELSE topic END, "
+        "topic_confidence = CASE WHEN topic_confidence IS NULL THEN ? "
+        "ELSE topic_confidence END, "
+        "classify_locked = CASE WHEN classify_locked IS NULL OR classify_locked = 0 THEN ? "
+        "ELSE classify_locked END "
+        "WHERE uid = ?",
+        (pred["domain"], pred["topic"], confidence, locked, uid),
+    )
+
+
+def _orchestrator_of_base(base):
+    """The Orchestrator record a wa rich session at `base` serves, else None. Trusted
+    only as a regular 0600 file owned by this user that names this base, the same test
+    wa applies before it relaunches an Orchestrator."""
+    if not base:
+        return None
+    try:
+        # Non-blocking, so a FIFO is refused below instead of stalling the hook.
+        fd = os.open(f"{base}.orchestrator-mcp.json",
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8") as f:
+            info = os.fstat(f.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600):
+                return None
+            env = json.load(f)["mcpServers"]["conductor-orchestrator"]["env"]
+        ident = env["CONDUCTOR_ORCHESTRATOR_ID"]
+        if env["CONDUCTOR_ORCHESTRATOR_RICH_BASE"] == base and _UUID_RE.fullmatch(ident):
+            return ident
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def _pane_rich_bases():
+    """{pane id: @wa-rich base} for every wa rich pane; {} when tmux can't be asked."""
+    try:
+        res = subprocess.run(
+            ["tmux", "list-panes", "-a", "-F", "#{pane_id}\t#{@wa-rich}"],
+            capture_output=True, text=True, timeout=2,
+        )
+    except Exception:
+        return {}
+    if res.returncode != 0:
+        return {}
+    pairs = (line.partition("\t") for line in res.stdout.splitlines())
+    return {pane: base for pane, _, base in pairs if base}
+
+
+def _stamp_orchestrator(db, uid, pane, bases=None):
+    """Record which Orchestrator `uid` serves, if its pane hosts one. Caller commits."""
+    # A nested headless run inherits the Orchestrator's pane but isn't the Orchestrator.
+    if os.environ.get("CLAUSTRUM_NESTED") == "1" and _nested_headless():
+        return
+    ident = _orchestrator_of_base((_pane_rich_bases() if bases is None else bases).get(pane))
+    if ident:
+        db.execute("UPDATE sessions SET orchestrator_id = ? "
+                   "WHERE uid = ? AND orchestrator_id IS NULL", (ident, uid))
+
+
+def _was_replaced(earlier, me):
+    """Whether `me` took over from `earlier`, another conversation of its Orchestrator,
+    rather than running beside it."""
+    same_process = earlier["pid"] is not None and earlier["pid"] == me["pid"]
+    if earlier["status"] not in ("active", "stale") or same_process:
+        return True
+    # In one pane a placeholder stands in for whatever runs there now, and a row without
+    # a pid can only be judged by the pane.
+    if earlier["uid"].startswith("tmux-") or not earlier["pid"]:
+        if earlier["tmux_pane"] == me["tmux_pane"]:
+            return True
+    return bool(earlier["pid"]) and not _pid_alive(earlier["pid"], earlier["boot_id"], me["boot_id"])
+
+
+def _retire_orchestrator_predecessors(db, uid, inherit_classification=True):
+    """Carry an Orchestrator's identity onto the conversation that now serves it.
+
+    Unlike pane lineage this needs neither a matching label nor the same pane or boot:
+    the Conductor record is the identity. The successor takes the topic, task and unread
+    messages; earlier conversations become 'superseded'. An earlier conversation whose
+    process still runs is left until it exits. Caller commits."""
+    me = db.execute("SELECT * FROM sessions WHERE uid = ?", (uid,)).fetchone()
+    if not me or not me["orchestrator_id"]:
+        return
+    rows = db.execute(
+        "SELECT * FROM sessions WHERE orchestrator_id = ? AND uid != ? AND host IS ? "
+        "ORDER BY last_seen DESC", (me["orchestrator_id"], uid, me["host"])).fetchall()
+    if not rows:
+        return
+    # A rollover continues the Orchestrator's work, so its first prompt opens nothing new.
+    db.execute("UPDATE sessions SET work_start_eligible = 0 WHERE uid = ?", (uid,))
+    preds = [r for r in rows if r["status"] != "superseded" and _was_replaced(r, me)]
+    if inherit_classification:
+        carried = []
+        for r in preds:
+            # An explicit clear ends what the topic and task may reach back to.
+            if (r["end_reason"] or "") == "clear":
+                break
+            if me["private"] or not r["private"]:
+                carried.append(r)
+        for r in carried:
+            if r["domain"] or r["topic"]:
+                # Codex only ever has placeholder rows, so between two of them the pick stands.
+                _fill_classification(db, uid, r, guessed=r["uid"].startswith("tmux-")
+                                     and not uid.startswith("tmux-"))
+                break
+        task = next((r["task"] for r in carried if r["task"]), None)
+        db.execute("UPDATE sessions SET task = COALESCE(task, ?) WHERE uid = ?", (task, uid))
+    for r in preds:
+        db.execute("UPDATE sessions SET status = 'superseded' WHERE uid = ?", (r["uid"],))
+        db.execute("DELETE FROM claims WHERE uid = ?", (r["uid"],))
+    retired = [r["uid"] for r in rows if r["status"] == "superseded"] + [r["uid"] for r in preds]
+    # An agent without hooks never reads its inbox on a prompt, so it needs a fresh push.
+    push = "push_pending = 1, push_attempts = 0, " if _hookless(uid) else ""
+    db.execute(f"UPDATE messages SET {push}to_uid = ? WHERE read_at IS NULL "
+               "AND to_uid IN (SELECT value FROM json_each(?))", (uid, json.dumps(retired)))
+    _hand_off_broadcasts(db, uid, retired)
+
+
+def _link_orchestrators(db, host):
+    """Heartbeat pass for agents without hooks (Codex) and rows that predate the stamp:
+    link live rows to their Orchestrator, then retire what each replaced. Caller commits."""
+    unlinked, panes = {}, {}
+    for r in db.execute(
+        "SELECT uid, tmux_pane, orchestrator_id FROM sessions WHERE status = 'active' "
+        "AND tmux_pane IS NOT NULL AND host = ?", (host,)
+    ).fetchall():
+        panes[r["tmux_pane"]] = panes.get(r["tmux_pane"], 0) + 1
+        if not r["orchestrator_id"]:
+            unlinked[r["uid"]] = r["tmux_pane"]
+    # Two live rows on one pane: one is a nested run, and the pane can't say which.
+    unlinked = {uid: pane for uid, pane in unlinked.items() if panes[pane] == 1}
+    if unlinked:
+        bases = _pane_rich_bases()
+        for uid, pane in unlinked.items():
+            if pane in bases:
+                _stamp_orchestrator(db, uid, pane, bases)
+    # Newest first, so the current conversation retires the older ones and not the reverse.
+    for r in db.execute(
+        "SELECT uid FROM sessions WHERE status = 'active' AND orchestrator_id IS NOT NULL "
+        "AND host = ? ORDER BY started_at DESC", (host,)
+    ).fetchall():
+        if db.execute("SELECT status FROM sessions WHERE uid = ?",
+                      (r["uid"],)).fetchone()["status"] == "active":
+            _retire_orchestrator_predecessors(db, r["uid"])
+
+
+def _current_conversation(db, uid):
+    """The live session to reach for `uid`: itself, or the conversation that now serves
+    its Orchestrator. `uid` unchanged when there is no such successor."""
+    row = db.execute("SELECT status, orchestrator_id, host FROM sessions WHERE uid = ?",
+                     (uid,)).fetchone()
+    if not row or not row["orchestrator_id"] or row["status"] in ("active", "stale"):
+        return uid
+    live = db.execute(
+        f"SELECT uid FROM sessions WHERE orchestrator_id = ? AND host IS ? AND {LIVE_STATUS} "
+        "ORDER BY uid LIKE 'tmux-%', started_at DESC LIMIT 1",
+        (row["orchestrator_id"], row["host"])).fetchone()
+    return live["uid"] if live else uid
 
 
 def _hand_off_broadcasts(db, successor, predecessors):
@@ -3322,13 +3482,16 @@ def _ensure_session(db, uid, cwd=None, inherit_classification=True):
          clean_seed),
     )
     if pane and prior and prior["tmux_pane"] != pane:
-        db.execute("UPDATE sessions SET rich = NULL WHERE uid = ?", (uid,))
+        db.execute("UPDATE sessions SET rich = NULL, orchestrator_id = NULL WHERE uid = ?",
+                   (uid,))
     if pane and db.execute("SELECT rich FROM sessions WHERE uid = ?",
                            (uid,)).fetchone()["rich"] is None:
         # Only a positive answer is kept: wa may mark the pane rich just after
         # the first hook runs, so "not rich" is asked again next time.
         if _pane_rich_name(pane)[1]:
             db.execute("UPDATE sessions SET rich = 1 WHERE uid = ?", (uid,))
+            _stamp_orchestrator(db, uid, pane)
+    _retire_orchestrator_predecessors(db, uid, inherit_classification)
     # Retire any predecessor rows in this same pane (a relaunch mints a new UID
     # but reuses the pane) so one lineage never shows as two sessions.
     _retire_pane_predecessors(db, uid, host, boot, pane,
@@ -4568,6 +4731,11 @@ def _do_cloud_sync(uid, cwd):
     except Exception:
         pass
 
+    try:
+        _publish_carried_topic(uid, checkin_resp)
+    except Exception:
+        pass
+
     # 2) Cross-machine roster + solved archive + inbox drain. A clean room stays
     #    registered but pulls nothing about other work and leaves its inbox
     #    undrained for after reconnect. Its cache keeps only messages already
@@ -4779,6 +4947,25 @@ def _render_solved(solved):
         for s in weak[:3]:
             lines.append(f"      • {_format_solved_entry(s)}")
     return lines
+
+
+def _publish_carried_topic(uid, checkin_resp):
+    """Give the cloud the topic an Orchestrator's new conversation inherited: the cloud
+    keys on uid alone, so it would otherwise list the successor as unclassified."""
+    if not isinstance(checkin_resp, dict) or checkin_resp.get("topic"):
+        return
+    db = get_db()
+    try:
+        row = db.execute(
+            "SELECT topic, topic_confidence, domain FROM sessions WHERE uid = ? "
+            "AND orchestrator_id IS NOT NULL AND COALESCE(private, 0) = 0 "
+            "AND COALESCE(topic, '') != '' AND COALESCE(topic_confidence, 0) >= ?",
+            (uid, CLASSIFY_CONF_FLOOR)).fetchone()
+    finally:
+        db.close()
+    if row:
+        _cloud_classify_self(uid, row["topic"], confidence=row["topic_confidence"],
+                             domain=row["domain"], timeout=CLOUD_TIMEOUT)
 
 
 def _mirror_cloud_topic(db, uid, checkin_resp):
@@ -5720,7 +5907,10 @@ def hook_stop(_args):
     ).fetchone()
     topic = (row["topic"] if row else None) or None
     db.execute(
-        "UPDATE sessions SET status = 'done', last_seen = ?, end_reason = ? WHERE uid = ?",
+        # An Orchestrator's replaced process can end after its successor registered; its
+        # row stays superseded.
+        "UPDATE sessions SET status = CASE WHEN status = 'superseded' "
+        "AND orchestrator_id IS NOT NULL THEN status ELSE 'done' END, last_seen = ?, end_reason = ? WHERE uid = ?",
         (now, reason, uid),
     )
     db.execute("DELETE FROM claims WHERE uid = ?", (uid,))
@@ -5890,6 +6080,9 @@ def cmd_checkin(args):
     )
     # Retire any predecessor rows in this same pane (a relaunch mints a new UID
     # but reuses the pane) so one lineage never shows as two sessions.
+    if pane:
+        _stamp_orchestrator(db, args.uid, pane)
+    _retire_orchestrator_predecessors(db, args.uid)
     _retire_pane_predecessors(db, args.uid, host, boot, pane)
     db.commit()
     db.close()
@@ -6096,6 +6289,7 @@ def cmd_heartbeat(args):
     if not target:
         agent_panes = _live_agent_panes()
         if agent_panes:
+            rich_bases = _pane_rich_bases()
             have = {
                 p: (u, pid, priv)
                 for (p, u, pid, priv) in db.execute(
@@ -6172,6 +6366,8 @@ def cmd_heartbeat(args):
                     (uid, label, now, now, now, host, pane, cpid, boot, kind, pane_cwd, tpath, pane_private,
                      1 if privacy_known else 0),
                 )
+                _stamp_orchestrator(db, uid, pane, rich_bases)
+                _retire_orchestrator_predecessors(db, uid)
                 _retire_pane_predecessors(db, uid, host, boot, pane)
                 row_private = db.execute(
                     "SELECT private FROM sessions WHERE uid = ?", (uid,)).fetchone()[0]
@@ -6206,6 +6402,10 @@ def cmd_heartbeat(args):
                 dups.append(r2["uid"])
         if dups:
             db.commit()
+
+    if not target:
+        _link_orchestrators(db, host)
+        db.commit()
 
     # RETIRE pane predecessors (full run): a relaunched pane leaves its prior
     # UID behind at 'stale'/'done' — not caught by the active-only dedup above,
@@ -6257,6 +6457,10 @@ def cmd_heartbeat(args):
         # dropped sessions into a wrong domain from the label before any prompt).
         resp = _cloud_checkin(uid, task=task, cwd=cwd, label=label, timeout=CLOUD_TIMEOUT,
                               started_at=started_at)
+        try:
+            _publish_carried_topic(uid, resp)
+        except Exception:
+            pass
         return resp is not None   # None == cloud unreachable (drives footer ❌)
 
     for uid, label, task, cwd, private, started_at in refreshed:
@@ -6836,12 +7040,18 @@ def _send_message(db, from_uid, to, to_email, mtype, body):
             return f"Could NOT message: {e}."
         if to_uid == from_uid:
             return "Could NOT message: that's this session."
+        # Between an Orchestrator's conversations nothing is live; its next one takes
+        # over whatever is left unread here.
         local = db.execute(
-            f"SELECT 1 FROM sessions WHERE uid = ? AND {LIVE_STATUS}",
+            f"SELECT {LIVE_STATUS} AS live FROM sessions WHERE uid = ? "
+            f"AND ({LIVE_STATUS} OR orchestrator_id IS NOT NULL)",
             (to_uid,),
         ).fetchone()
         if local:
             _queue_push(db, from_uid, to_uid, mtype, body)
+            if not local["live"]:
+                return (f"Queued for {to_uid[:12]}: that Orchestrator has no live "
+                        "conversation, so its next one gets it.")
             return f"Sent to {to_uid[:12]} (local)."
         if not _looks_like_uid(to_uid):
             if UID_PREFIX.match(to_uid):
@@ -6893,7 +7103,11 @@ def _resolve_target(db, target, fuzzy=False):
         if len(rows) > 1:
             names = ", ".join(f"{r['label'] or '?'} ({r['uid'][:12]})" for r in rows[:5])
             raise AmbiguousTarget(f"'{target}' matches several sessions: {names}")
-    return None
+    earlier = db.execute(
+        "SELECT uid FROM sessions WHERE uid LIKE ? || '%' ESCAPE '\\' "
+        "AND orchestrator_id IS NOT NULL", (like,)).fetchall()
+    current = {_current_conversation(db, r["uid"]) for r in earlier}
+    return current.pop() if len(current) == 1 else None
 
 
 def _session_name(db, uid):
@@ -7018,9 +7232,9 @@ def cmd_reply(args):
     if not q:
         sys.exit(f"claustrum: question #{args.re} not found (expired?); "
                  "use `claustrum send --to <session>` instead")
-    if q["to_uid"] != uid:
+    if uid not in (q["to_uid"], _current_conversation(db, q["to_uid"])):
         sys.exit(f"claustrum: question #{args.re} was not asked of this session")
-    asker = q["from_uid"]
+    asker = _current_conversation(db, q["from_uid"])
     name = _session_name(db, asker)
     # The write lock makes the answered check and the insert one step, so two
     # concurrent replies can't both land.
