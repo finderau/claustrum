@@ -5889,9 +5889,10 @@ def hook_stop(_args):
     ).fetchone()
     topic = (row["topic"] if row else None) or None
     db.execute(
-        # A replaced process can end after its successor registered; it stays superseded.
-        "UPDATE sessions SET status = CASE WHEN status = 'superseded' THEN status "
-        "ELSE 'done' END, last_seen = ?, end_reason = ? WHERE uid = ?",
+        # An Orchestrator's replaced process can end after its successor registered; its
+        # row stays superseded.
+        "UPDATE sessions SET status = CASE WHEN status = 'superseded' "
+        "AND orchestrator_id IS NOT NULL THEN status ELSE 'done' END, last_seen = ?, end_reason = ? WHERE uid = ?",
         (now, reason, uid),
     )
     db.execute("DELETE FROM claims WHERE uid = ?", (uid,))
