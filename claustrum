@@ -3107,6 +3107,20 @@ def _stamp_orchestrator(db, uid, pane, bases=None):
                    "WHERE uid = ? AND orchestrator_id IS NULL", (ident, uid))
 
 
+def _was_replaced(earlier, me):
+    """Whether `me` took over from `earlier`, another conversation of its Orchestrator,
+    rather than running beside it."""
+    same_process = earlier["pid"] is not None and earlier["pid"] == me["pid"]
+    if earlier["status"] not in ("active", "stale") or same_process:
+        return True
+    # In one pane a placeholder stands in for whatever runs there now, and a row without
+    # a pid can only be judged by the pane.
+    if earlier["uid"].startswith("tmux-") or not earlier["pid"]:
+        if earlier["tmux_pane"] == me["tmux_pane"]:
+            return True
+    return bool(earlier["pid"]) and not _pid_alive(earlier["pid"], earlier["boot_id"], me["boot_id"])
+
+
 def _retire_orchestrator_predecessors(db, uid, inherit_classification=True):
     """Carry an Orchestrator's identity onto the conversation that now serves it.
 
@@ -3124,11 +3138,7 @@ def _retire_orchestrator_predecessors(db, uid, inherit_classification=True):
         return
     # A rollover continues the Orchestrator's work, so its first prompt opens nothing new.
     db.execute("UPDATE sessions SET work_start_eligible = 0 WHERE uid = ?", (uid,))
-    preds = [r for r in rows if r["status"] != "superseded"
-             and not _is_live_peer(r, me["pid"], me["boot_id"])
-             # Without a pid, only sharing the pane shows an active row was replaced.
-             and not (r["status"] == "active" and not r["pid"]
-                      and r["tmux_pane"] != me["tmux_pane"])]
+    preds = [r for r in rows if r["status"] != "superseded" and _was_replaced(r, me)]
     if inherit_classification:
         carried = []
         for r in preds:
@@ -3149,7 +3159,9 @@ def _retire_orchestrator_predecessors(db, uid, inherit_classification=True):
         db.execute("UPDATE sessions SET status = 'superseded' WHERE uid = ?", (r["uid"],))
         db.execute("DELETE FROM claims WHERE uid = ?", (r["uid"],))
     retired = [r["uid"] for r in rows if r["status"] == "superseded"] + [r["uid"] for r in preds]
-    db.execute("UPDATE messages SET to_uid = ? WHERE read_at IS NULL "
+    # An agent without hooks never reads its inbox on a prompt, so it needs a fresh push.
+    push = "push_pending = 1, push_attempts = 0, " if _hookless(uid) else ""
+    db.execute(f"UPDATE messages SET {push}to_uid = ? WHERE read_at IS NULL "
                "AND to_uid IN (SELECT value FROM json_each(?))", (uid, json.dumps(retired)))
     _hand_off_broadcasts(db, uid, retired)
 

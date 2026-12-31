@@ -310,6 +310,51 @@ def test_a_running_earlier_conversation_is_not_retired(w):
     assert w.live() == sorted([OLD, NEW])
 
 
+def _codex_tick(w, monkeypatch, panes):
+    monkeypatch.setattr(w.m, "_find_codex_by_pid", lambda pid: None)
+    monkeypatch.setattr(w.m, "_live_agent_panes",
+                        lambda: {pane: (pid, "codex", "/tmp/x") for pane, pid in panes.items()})
+    w.run(w.m.cmd_heartbeat, tmux_session=None)
+
+
+def test_a_running_codex_conversation_in_another_pane_is_not_retired(w, monkeypatch):
+    w.orchestrator()
+    w.orchestrator(pane="%6")
+    w.alive |= {100, 200}
+    _codex_tick(w, monkeypatch, {PANE: 100})
+    _codex_tick(w, monkeypatch, {PANE: 100, "%6": 200})
+    assert w.live() == [f"tmux-h-{PANE}-100", "tmux-h-%6-200"]
+    w.alive.discard(100)
+    _codex_tick(w, monkeypatch, {"%6": 200})
+    assert w.live() == ["tmux-h-%6-200"]
+
+
+@pytest.mark.parametrize("attempts, pending", [(claustrum.PUSH_RETRIES, 0), (3, 1)])
+def test_an_undelivered_message_is_pushed_to_a_codex_successor(w, monkeypatch, attempts, pending):
+    w.orchestrator()
+    w.process(300, pane="%6", label="child")
+    w.start(CHILD)
+    w.process(100)
+    _codex_tick(w, monkeypatch, {PANE: 100})
+    old, new = f"tmux-h-{PANE}-100", f"tmux-h-{PANE}-200"
+    w.run(w.m.cmd_send, uid=CHILD, to=old, type="info", body="still unread")
+    w.sql("UPDATE messages SET push_attempts = ?, push_pending = ?, read_at = NULL WHERE to_uid = ?",
+          attempts, pending, old)
+    w.process(200, replaces=100)
+    _codex_tick(w, monkeypatch, {PANE: 200})
+    pushed = []
+    monkeypatch.setattr(w.m, "_push_prompt", lambda session, text, qid=None: pushed.append(text) or True)
+    db = w.m.get_db()
+    try:
+        w.m._drain_all_pushes(db)
+        w.m._drain_all_pushes(db)
+    finally:
+        db.close()
+    assert len(pushed) == 1 and "still unread" in pushed[0]
+    assert dict(w.sql("SELECT to_uid, push_pending FROM messages WHERE body = 'still unread'")[0]) == \
+        {"to_uid": new, "push_pending": 0}
+
+
 def test_nested_run_in_the_orchestrator_pane_is_not_the_orchestrator(w, monkeypatch):
     w.orchestrator()
     w.process(100)
