@@ -116,6 +116,8 @@ CLASSIFY_MIN_TURN = 2
 # because a cold-start LLM CLI under load (many sessions classifying at once) can
 # blow a tight bound, and a timeout leaves the session untagged for another cycle.
 CLASSIFY_CMD_TIMEOUT = 45
+# CLAUSTRUM_RENAME_CMD runs on the prompt hook's critical path, so it is cut off early.
+RENAME_CMD_TIMEOUT = 2
 # How much transcript the skill hands the judge. A generous bound (≈ whole chat
 # for most sessions) so the pick is grounded in what the work IS, not the opening
 # slug; still capped so a marathon session can't blow the model's context window.
@@ -2806,10 +2808,30 @@ def _valid_session_name(name):
     return not _is_generic_label(name)
 
 
+def _report_rename(pane, old, new, automatic):
+    """Tell the optional CLAUSTRUM_RENAME_CMD about a rename tmux confirmed, as JSON on
+    stdin. The rename stands whatever the command does, so every failure is ignored."""
+    cmd = os.environ.get("CLAUSTRUM_RENAME_CMD")
+    if not cmd or old == new:
+        return
+    try:
+        subprocess.run(
+            shlex.split(cmd), text=True, timeout=RENAME_CMD_TIMEOUT,
+            input=json.dumps({"pane": pane, "old": old, "new": new, "automatic": automatic}),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env={**os.environ, "CLAUSTRUM_DISABLED": "1"},
+        )
+    except Exception:
+        pass
+
+
 def _rename_tmux_session(target, name, *, expected=None):
     """Rename the tmux session holding `target` (pane id or session name),
     retrying with a numeric suffix since session names must be unique. Returns
     the name that stuck, else None."""
+    old = expected
+    if expected is None and os.environ.get("CLAUSTRUM_RENAME_CMD"):
+        old = _live_session_name(target)
     for cand in (name, *(f"{name}-{i}" for i in range(2, 6))):
         if expected is None:
             cmd = ["rename-session", "-t", target, cand, ";",
@@ -2830,6 +2852,7 @@ def _rename_tmux_session(target, name, *, expected=None):
             capture_output=True, text=True, timeout=2,
         )
         if r.returncode == 0 and (expected is None or r.stdout.strip() == cand):
+            _report_rename(target, old, cand, automatic=expected is not None)
             return cand
         if expected is not None and _live_session_name(target) != expected:
             return None
@@ -5312,6 +5335,7 @@ def hook_prompt(_args):
     # generic names — a wa-spawned or hand-chosen name is left alone — and the
     # agent can still refine it later via the directive.
     if prompt:
+        db.commit()  # Renaming waits on tmux and CLAUSTRUM_RENAME_CMD; don't hold the database meanwhile.
         new_name = _self_rename_if_generic(raw_prompt[:2000])
         if new_name:
             db.execute(
